@@ -6,6 +6,7 @@ const drama = { id: '7710503618658454553', title: '回归测试短剧', descript
 const detail = { ...drama, status: 'finished', episodes: [1, 2, 3].map(n => ({ number: n, id: `771050556482809346${n}`, state: n === 3 ? 'unavailable' : 'listed' })) };
 test.beforeEach(async ({ page }) => {
   await page.route('**/api/prewarm',route=>route.fulfill({status:202,json:{accepted:0}}));
+  await page.route('**/api/playback-events',route=>route.fulfill({status:204}));
   await page.route('**/api/playback-metrics',route=>route.fulfill({status:204}));
   await page.route('**/api/profile',route=>route.fulfill({json:{independent:true}}));
   await page.route('**/api/official-home*',route=>route.fulfill({json:{sections:[]}}));
@@ -212,7 +213,7 @@ test('manual viewing can preload early while automatic next episode is disabled'
 
 test('HLS plays before the final playlist and follows later segments',async({page})=>{
  let complete=false,partialRequests=0;const token='a'.repeat(40),base=`/api/media/${token}/`;const manifest=await readFile('/tmp/hongguo-hls-fixture/index.m3u8','utf8');
- const lines=manifest.split('\n');let segments=0;const partial:string[]=[];for(const line of lines){if(line.startsWith('#EXTINF:')&&segments>=2)break;if(line.endsWith('.m4s'))segments++;partial.push(line)}
+ const lines=manifest.split('\n');let segments=0;const partial:string[]=[];for(const line of lines){if(line.startsWith('#EXTINF:')&&segments>=4)break;if(line.endsWith('.m4s'))segments++;partial.push(line)}
  await page.route('**/api/inspect*',route=>route.fulfill({json:{state:'media_ready',mediaUrl:base+'index.m3u8',mediaType:'hls',durationSeconds:24,quality:'540p',qualities:['540p']}}));
  await page.route(`**${base}*`,async route=>{const name=new URL(route.request().url()).pathname.split('/').pop()!;if(name==='index.m3u8'){if(!complete)partialRequests++;return route.fulfill({body:complete?manifest:partial.join('\n')+'\n',contentType:'application/vnd.apple.mpegurl'})};return route.fulfill({body:await readFile('/tmp/hongguo-hls-fixture/'+name),contentType:'video/mp4'})});
  await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>page.locator('.watch-view video').evaluate((v:HTMLVideoElement)=>v.currentTime),{timeout:12000}).toBeGreaterThan(0);expect(partialRequests).toBeGreaterThan(0);expect(complete).toBe(false);
@@ -244,4 +245,11 @@ test('HTTP-style crypto without randomUUID renders homepage and player',async({p
  await page.route('**/api/inspect*',route=>route.fulfill({json:{state:'media_ready',mediaUrl:'/api/media/http-compat',quality:'1080p',qualities:['1080p']}}));
  const clip=await readFile('/tmp/hongguo-ui-test.mp4');await page.route('**/api/media/http-compat',route=>route.fulfill({contentType:'video/mp4',body:clip}));
  await page.goto('/');await expect(page.getByRole('heading',{name:drama.title,exact:true})).toBeVisible();await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>page.locator('.watch-view video').evaluate((v:HTMLVideoElement)=>v.readyState)).toBeGreaterThanOrEqual(2);expect(errors).toEqual([]);
+});
+
+test('failed HLS automatically prepares isolated MP4 fallback',async({page})=>{
+ const clip=await readFile('/tmp/hongguo-ui-test.mp4');let fallbackCalls=0;
+ await page.route('**/api/inspect*',route=>{const mp4=new URL(route.request().url()).searchParams.get('delivery')==='mp4';if(mp4)fallbackCalls++;return route.fulfill({json:{state:'media_ready',mediaUrl:mp4?'/api/media/recovery-mp4':'/api/media/'+'f'.repeat(40)+'/index.m3u8',durationSeconds:24,quality:'1080p',qualities:['1080p']}})});
+ await page.route('**/api/media/'+ 'f'.repeat(40)+'/**',route=>route.fulfill({status:404}));await page.route('**/api/media/recovery-mp4',route=>route.fulfill({body:clip,contentType:'video/mp4'}));
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>fallbackCalls,{timeout:25000}).toBe(1);await expect(page.locator('.watch-view video')).toHaveAttribute('src','/api/media/recovery-mp4');await expect.poll(()=>page.locator('.watch-view video').evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
 });

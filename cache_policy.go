@@ -14,7 +14,7 @@ import (
 )
 
 const GiB int64 = 1 << 30
-const pipelineVersion = "hls-v2"
+const pipelineVersion = "hls-v3"
 
 type prefixKey struct{}
 type expectedAssetKey struct{}
@@ -293,11 +293,17 @@ func (m *mediaCoordinator) backgroundAllowedLocked() bool {
 	}
 	active := 0
 	for _, e := range m.files {
+		if (e.active || e.promoting) && !e.background && e.record != nil && !e.record.Complete {
+			return false
+		}
 		if e.active && e.background {
 			active++
 		}
 	}
 	for _, j := range m.jobs {
+		if !j.bg {
+			return false
+		}
 		if j.bg {
 			active++
 		}
@@ -350,7 +356,7 @@ func (a *adapter) serveCacheStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		classes[k] += e.size
 	}
-	writeJSON(w, 200, map[string]any{"budget": p, "chargedBytes": m.usageLocked(), "reservationBytes": m.reserved, "freeDiskBytes": m.freeLocked(), "items": len(m.files), "classes": classes, "metrics": m.metrics, "firstFrameLatency": m.latencyLocked(), "backgroundBandwidthLimit": 0, "networkConcurrency": 4, "backgroundConcurrency": 2, "transcodeConcurrency": 1, "remuxConcurrency": 1})
+	writeJSON(w, 200, map[string]any{"budget": p, "chargedBytes": m.usageLocked(), "reservationBytes": m.reserved, "freeDiskBytes": m.freeLocked(), "items": len(m.files), "classes": classes, "metrics": m.metrics, "firstFrameLatency": m.latencyLocked(), "playbackEvents": m.events, "backgroundBandwidthLimit": 0, "networkConcurrency": 4, "backgroundConcurrency": 2, "transcodeConcurrency": 1, "remuxConcurrency": 1})
 }
 func canonicalMediaKey(video, episode, q, codec string) string {
 	if video == "" {

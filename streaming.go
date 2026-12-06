@@ -55,7 +55,7 @@ func writePackage(dir string, r packageRecord) error {
 	return saveProfile(filepath.Join(dir, "record.json"), b)
 }
 func (a *adapter) prepareMedia(ctx context.Context, pb *model.Playback) (string, error) {
-	if a.profileID != "" && os.Getenv("HONGGUO_STREAMING") != "0" {
+	if !mp4Delivery(ctx) && a.profileID != "" && os.Getenv("HONGGUO_STREAMING") != "0" {
 		if url, e := a.prepareStream(ctx, pb); e == nil {
 			return url, nil
 		} else if expected, _ := ctx.Value(expectedAssetKey{}).(string); expected != "" {
@@ -105,6 +105,7 @@ func (a *adapter) serveSegment(w http.ResponseWriter, r *http.Request, token, na
 		http.Error(w, "视频分段生成失败，请重试", 502)
 		return
 	}
+	complete := entry.record.Complete
 	path := filepath.Join(entry.path, name)
 	entry.readers++
 	defer func() { m.Lock(); entry.readers--; m.Unlock() }()
@@ -122,6 +123,15 @@ func (a *adapter) serveSegment(w http.ResponseWriter, r *http.Request, token, na
 	}
 	if name == "index.m3u8" {
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		if complete {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				http.Error(w, "媒体清单读取失败", 500)
+				return
+			}
+			w.Write([]byte(strings.ReplaceAll(string(b), "#EXT-X-PLAYLIST-TYPE:EVENT", "#EXT-X-PLAYLIST-TYPE:VOD")))
+			return
+		}
 	} else {
 		w.Header().Set("Content-Type", "video/mp4")
 	}

@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -130,7 +132,7 @@ func (a *adapter) prepareMP4(ctx context.Context, pb *model.Playback) (string, e
 	if copyTracks {
 		args = append(args, "-c", "copy")
 	} else {
-		args = append(args, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p", "-c:a", "aac")
+		args = append(args, transcodeOptions()...)
 	}
 	args = append(args, "-movflags", "+faststart", "-fs", "83886080", out)
 	// Do not log argv or stderr: media processors can repeat signed URLs or key material.
@@ -138,12 +140,19 @@ func (a *adapter) prepareMP4(ctx context.Context, pb *model.Playback) (string, e
 	reportPreparation(ctx, "processing")
 	err = cmd.Run()
 	if err != nil && copyTracks && ctx.Err() == nil {
-		args = append(baseArgs, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", "-fs", "83886080", out)
+		args = append(append(append([]string{}, baseArgs...), transcodeOptions()...), "-movflags", "+faststart", "-fs", "83886080", out)
 		err = exec.CommandContext(ctx, bin, args...).Run()
 	}
 	if err != nil {
 		os.Remove(out)
 		return "", errors.New("本地视频处理失败（FFmpeg）；请确认二进制及编码支持，或重试")
+	}
+	if pb.DurationSeconds > 0 {
+		info, _ := exec.CommandContext(ctx, bin, "-hide_banner", "-i", out).CombinedOutput()
+		if !completeMP4Duration(string(info), min(pb.DurationSeconds, 600)) {
+			_ = os.Remove(out)
+			return "", errors.New("备用视频未完整生成，拒绝交付截断文件")
+		}
 	}
 	if err = os.Chmod(out, 0600); err != nil {
 		os.Remove(out)
@@ -202,4 +211,17 @@ func (a *adapter) serveMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "video/mp4")
 	http.ServeContent(w, r, "episode.mp4", stat.ModTime(), f)
+}
+
+var outputDuration = regexp.MustCompile(`Duration: ([0-9]+):([0-9]+):([0-9.]+)`)
+
+func completeMP4Duration(metadata string, expected int) bool {
+	m := outputDuration.FindStringSubmatch(metadata)
+	if len(m) != 4 {
+		return false
+	}
+	h, _ := strconv.ParseFloat(m[1], 64)
+	minutes, _ := strconv.ParseFloat(m[2], 64)
+	seconds, _ := strconv.ParseFloat(m[3], 64)
+	return h*3600+minutes*60+seconds >= float64(expected)-3
 }

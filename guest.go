@@ -124,7 +124,7 @@ func (a *adapter) inspectGuestRaw(parent context.Context, input string, number i
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	cacheKey := fmt.Sprintf("%s/%d/%s", seriesID, number, requestedQuality(ctx))
+	cacheKey := fmt.Sprintf("%s/%d/%s", seriesID, number, playbackCacheQuality(ctx))
 	g := &guestDiagnostic{SDK: "openhongguo v0.4.1", Stage: "device_registration", Requests: []requestTrace{}}
 	ctx = context.WithValue(ctx, traceContextKey{}, &g.Requests)
 	r := &inspection{Channel: "guest", SourceURL: page, CheckedAt: time.Now().UTC().Format(time.RFC3339), SeriesID: seriesID, Title: "游客设备验证", State: "guest_error", Episodes: []episode{}, Notes: []string{"使用非官方开源 SDK 访问红果官方客户端接口。", "仅注册并复用一台匿名设备，不自动轮换；请求记录不含设备 ID、签名或密钥。"}, Guest: g}

@@ -358,7 +358,7 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		if copyTracks {
 			args = append(args, "-c", "copy")
 		} else {
-			args = append(args, "-threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*2)", "-c:a", "aac")
+			args = append(args, transcodeOptions()...)
 		}
 		args = append(args, "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", "-hls_playlist_type", "event", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4", "-hls_flags", "temp_file+independent_segments", "-hls_segment_filename", filepath.Join(stage, "seg%06d.m4s"), filepath.Join(stage, "index.m3u8"))
 		cmd := exec.CommandContext(runCtx, ffmpegPath(), args...)
@@ -391,7 +391,7 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 						stop()
 					} else if playlist != "" {
 						m.Lock()
-						if !readyOnce && validFirstSegment(entry.path) {
+						if !readyOnce && validFirstSegment(entry.path) && (seconds > 0 || startupReady(playlistSeconds(playlist), time.Since(start).Seconds(), pb.DurationSeconds, strings.Contains(playlist, "#EXT-X-ENDLIST"))) {
 							readyOnce = true
 							entry.record.FirstMS = time.Since(start).Milliseconds()
 							close(ready)

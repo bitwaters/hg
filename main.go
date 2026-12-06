@@ -117,6 +117,7 @@ func newHandler(a *adapter, port int) http.Handler {
 	mux.HandleFunc("/api/cache-status", a.serveCacheStatus)
 	mux.HandleFunc("/api/prewarm", a.servePrewarm)
 	mux.HandleFunc("/api/playback-metrics", a.servePlaybackMetrics)
+	mux.HandleFunc("/api/playback-events", a.servePlaybackEvents)
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	mux.HandleFunc("/api/inspect", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {

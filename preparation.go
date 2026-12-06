@@ -18,6 +18,16 @@ import (
 
 type qualityKey struct{}
 type backgroundKey struct{}
+type deliveryKey struct{}
+
+func mp4Delivery(ctx context.Context) bool { v, _ := ctx.Value(deliveryKey{}).(bool); return v }
+func playbackCacheQuality(ctx context.Context) string {
+	q := requestedQuality(ctx)
+	if mp4Delivery(ctx) {
+		q += "~mp4"
+	}
+	return q
+}
 
 func requestedQuality(ctx context.Context) string {
 	q, _ := ctx.Value(qualityKey{}).(string)
@@ -32,6 +42,7 @@ func playbackRequestContext(r *http.Request) context.Context {
 		q = "best"
 	}
 	ctx := context.WithValue(r.Context(), qualityKey{}, q)
+	ctx = context.WithValue(ctx, deliveryKey{}, r.URL.Query().Get("delivery") == "mp4")
 	if r.URL.Query().Get("scope") == "prefix" {
 		n, _ := strconv.Atoi(r.URL.Query().Get("seconds"))
 		if n < 8 {
@@ -142,6 +153,7 @@ type mediaCoordinator struct {
 	warmActive      int
 	foregroundUntil time.Time
 	recent          map[*adapter][]string
+	events          []playbackEvent
 	samples         []playbackSample
 	metrics         cacheMetrics
 }
@@ -168,7 +180,7 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 	if e != nil {
 		return nil, e
 	}
-	key := fmt.Sprintf("%s/%s/%d/%s", a.profileID, page, n, requestedQuality(ctx))
+	key := fmt.Sprintf("%s/%s/%d/%s", a.profileID, page, n, playbackCacheQuality(ctx))
 	bg, _ := ctx.Value(backgroundKey{}).(bool)
 	if prefixSeconds(ctx) > 0 {
 		key += "/prefix"
@@ -185,7 +197,7 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 		ids := pagePath.FindStringSubmatch(u.Path)
 		if len(ids) > 1 {
 			a.mediaMu.Lock()
-			if r := a.guestResults[fmt.Sprintf("%s/%d/%s", ids[1], n, requestedQuality(ctx))]; r != nil {
+			if r := a.guestResults[fmt.Sprintf("%s/%d/%s", ids[1], n, playbackCacheQuality(ctx))]; r != nil {
 				targetToken = mediaToken(r.MediaURL)
 			}
 			a.mediaMu.Unlock()
@@ -210,7 +222,7 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 			}
 		}
 	}
-	if cached := a.cachedPlaybackContextLocked(ctx, page, n, requestedQuality(ctx)); cached != nil {
+	if cached := a.cachedPlaybackContextLocked(ctx, page, n, playbackCacheQuality(ctx)); cached != nil {
 		if !bg {
 			token := strings.Split(strings.TrimPrefix(cached.MediaURL, "/api/media/"), "/")[0]
 			if entry := m.files[token]; entry != nil {
@@ -238,6 +250,7 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 		worker, cancel := context.WithTimeout(context.Background(), 160*time.Second)
 		worker = context.WithValue(worker, qualityKey{}, requestedQuality(ctx))
 		worker = context.WithValue(worker, backgroundKey{}, bg)
+		worker = context.WithValue(worker, deliveryKey{}, mp4Delivery(ctx))
 		worker = context.WithValue(worker, prefixKey{}, prefixSeconds(ctx))
 		reservation := &reservationTicket{}
 		worker = context.WithValue(worker, reservationKey{}, reservation)
@@ -254,7 +267,7 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 					err = worker.Err()
 				} else {
 					m.Lock()
-					result = a.cachedPlaybackContextLocked(worker, page, n, requestedQuality(worker))
+					result = a.cachedPlaybackContextLocked(worker, page, n, playbackCacheQuality(worker))
 					ok := result != nil || m.admitLocked(preparationReservation, bg)
 					if ok && result == nil {
 						m.reserved += preparationReservation

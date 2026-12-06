@@ -1,4 +1,5 @@
 import Hls from 'hls.js/light';
+import {reportPlayback} from './playback-policy';
 
 // Immutable same-origin segment bytes are shared between the bounded warmer and the main loader.
 const segments=new Map<string,ArrayBuffer>();
@@ -22,10 +23,15 @@ export function attachStream(video:HTMLVideoElement,url:string,onError:(message:
  if(!url.endsWith('.m3u8')){video.src=url;return()=>{}}
  if(!Hls.isSupported()&&video.canPlayType('application/vnd.apple.mpegurl')){video.src=url;return()=>{}}
  if(!Hls.isSupported()){onError('当前浏览器不支持分段视频，请使用支持MSE或原生HLS的浏览器');return()=>{}}
- const hls=new Hls({loader:SegmentLoader,autoStartLoad:true,manifestLoadingMaxRetry:2,levelLoadingMaxRetry:2,fragLoadingMaxRetry:2,startPosition:0,lowLatencyMode:false,liveDurationInfinity:false,liveSyncDurationCount:100000,maxBufferLength:warm?4:20,maxMaxBufferLength:warm?8:40,backBufferLength:10,maxBufferSize:warm?4*1024*1024:20*1024*1024});
- hls.on(Hls.Events.ERROR,(_,data)=>{if(data.fatal){onError('视频分段加载失败，请重新尝试');hls.stopLoad()}});
+ const hls=new Hls({loader:SegmentLoader,autoStartLoad:true,manifestLoadingMaxRetry:2,levelLoadingMaxRetry:2,fragLoadingMaxRetry:2,startPosition:0,lowLatencyMode:false,liveDurationInfinity:false,liveSyncDurationCount:100000,maxBufferLength:warm?4:60,maxMaxBufferLength:warm?8:90,backBufferLength:10,maxBufferSize:warm?4*1024*1024:64*1024*1024});
+ let networkRetries=0,mediaRetries=0,recoveryTimer:ReturnType<typeof setTimeout>|undefined;let destroyed=false;
+ hls.on(Hls.Events.ERROR,(_,data)=>{if(!data.fatal||destroyed)return;const status=data.response?.code||0;reportPlayback('hls-error',String(data.details),status);
+ if(!warm&&data.type===Hls.ErrorTypes.NETWORK_ERROR&&status!==401&&status!==403&&status!==404&&networkRetries<2){const attempt=++networkRetries;recoveryTimer=setTimeout(()=>{if(!destroyed){reportPlayback('network-retry',String(data.details),status);if(String(data.details).startsWith('manifest'))hls.loadSource(url);else hls.startLoad(video.currentTime)}},attempt*1000);return}
+ if(!warm&&data.type===Hls.ErrorTypes.MEDIA_ERROR&&mediaRetries++<1){reportPlayback('media-recovery',String(data.details),status);hls.recoverMediaError();return}
+ onError(`视频加载失败（${data.details}${status?`，HTTP ${status}`:''}）`);hls.stopLoad();
+ });
  if(warm)hls.on(Hls.Events.BUFFER_APPENDED,()=>{if(video.buffered.length&&video.buffered.end(0)-video.buffered.start(0)>=2)hls.stopLoad()});
- hls.loadSource(url);hls.attachMedia(video);return()=>hls.destroy();
+ hls.loadSource(url);hls.attachMedia(video);return()=>{destroyed=true;clearTimeout(recoveryTimer);hls.destroy()};
 }
 export function warmStream(url:string):{video:HTMLVideoElement;stop:()=>void}{
  const video=document.createElement('video');video.muted=true;video.playsInline=true;video.preload='auto';const destroy=attachStream(video,url,()=>{},true);
