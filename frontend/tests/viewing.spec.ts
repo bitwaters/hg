@@ -237,3 +237,11 @@ test('switching while full promotion is pending uses foreground preparation',asy
  await page.route('**/api/media/lifecycle-*',route=>route.fulfill({body:clip,contentType:'video/mp4'}));
  try{await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();const video=page.locator('.watch-view video');await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.readyState)).toBeGreaterThanOrEqual(2);await video.evaluate((v:HTMLVideoElement)=>{v.currentTime=11;void v.play()});await expect.poll(()=>promotionPending,{timeout:14000}).toBe(true);await page.getByRole('button',{name:'播放第 2 集',exact:true}).click();await expect.poll(()=>foregroundNext).toBe(1);await expect(video).toHaveAttribute('src','/api/media/lifecycle-2');release();await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0)}finally{release()}
 });
+
+test('HTTP-style crypto without randomUUID renders homepage and player',async({page})=>{
+ const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message));
+ await page.addInitScript(()=>{Object.defineProperty(globalThis.crypto,'randomUUID',{value:undefined,configurable:true})});
+ await page.route('**/api/inspect*',route=>route.fulfill({json:{state:'media_ready',mediaUrl:'/api/media/http-compat',quality:'1080p',qualities:['1080p']}}));
+ const clip=await readFile('/tmp/hongguo-ui-test.mp4');await page.route('**/api/media/http-compat',route=>route.fulfill({contentType:'video/mp4',body:clip}));
+ await page.goto('/');await expect(page.getByRole('heading',{name:drama.title,exact:true})).toBeVisible();await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>page.locator('.watch-view video').evaluate((v:HTMLVideoElement)=>v.readyState)).toBeGreaterThanOrEqual(2);expect(errors).toEqual([]);
+});

@@ -2,7 +2,8 @@ import {useEffect} from 'react';
 import {ensureProfile} from './api';
 import {recommendationCandidates} from './warm-candidates.ts';
 import type {WarmCandidate} from './warm-candidates.ts';
-export const warmSessionID=()=>crypto.randomUUID().replaceAll('-','')+crypto.randomUUID().replaceAll('-','').slice(0,8);
+import {sessionID} from './session-id';
+export const warmSessionID=sessionID;
 export async function updatePrewarm(session:string,quality:string,items:WarmCandidate[],paused=false,signal?:AbortSignal){
  await ensureProfile();if(signal?.aborted)return;
  const response=await fetch('/api/prewarm',{method:'POST',signal,keepalive:paused,headers:{'Content-Type':'application/json'},body:JSON.stringify({session,quality,items:items.slice(0,50),paused})});

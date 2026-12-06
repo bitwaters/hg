@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import Artplayer from 'artplayer';
 import {attachStream,warmStream,clearWarmSegments} from './streaming';
 import {shouldPreload,preparationEstimate} from './preload';
-import {updatePrewarm} from './recommendation-prewarm';
+import {updatePrewarm,warmSessionID} from './recommendation-prewarm';
 import type { Detail, Drama, Library, PreparationProgress, PreparationStage, Playback } from './types';
 import { getJSON, preparePlayback } from './api';
 import { addProgress, nextEpisode, resumePosition, toggleFavorite } from './library';
@@ -18,7 +18,7 @@ export function Watch({ initial, initialEpisode, library, updateLibrary, onClose
   const [actualQuality,setActualQuality]=useState('');
   const [qualityNotice,setQualityNotice]=useState('');
   const [preloadStatus,setPreloadStatus]=useState('');
-  const leaseID=useRef(crypto.randomUUID().replaceAll('-','')+crypto.randomUUID().replaceAll('-','').slice(0,8));
+  const leaseID=useRef(warmSessionID());
   const qualityAction=useRef<(q:string)=>void>(()=>{});
   const switchPaused=useRef(false);
   const retryIntent=useRef(false);
