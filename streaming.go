@@ -58,6 +58,8 @@ func (a *adapter) prepareMedia(ctx context.Context, pb *model.Playback) (string,
 	if a.profileID != "" && os.Getenv("HONGGUO_STREAMING") != "0" {
 		if url, e := a.prepareStream(ctx, pb); e == nil {
 			return url, nil
+		} else if expected, _ := ctx.Value(expectedAssetKey{}).(string); expected != "" {
+			return "", e
 		} else if prefixSeconds(ctx) > 0 {
 			return "", e
 		} else if ctx.Err() != nil {

@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 func (a *adapter) restorePackages() {
@@ -25,7 +24,7 @@ func (a *adapter) restorePackages() {
 		}
 		data, e := os.ReadFile(filepath.Join(path, "record.json"))
 		var record packageRecord
-		if e != nil || len(data) > 1<<20 || json.Unmarshal(data, &record) != nil || !profilePattern.MatchString(record.Owner) || time.Since(record.Used) > 72*time.Hour || !numericID.MatchString(record.Result.SeriesID) || record.Result.CurrentEpisode < 1 {
+		if e != nil || len(data) > 1<<20 || json.Unmarshal(data, &record) != nil || !profilePattern.MatchString(record.Owner) || !numericID.MatchString(record.Result.SeriesID) || record.Result.CurrentEpisode < 1 {
 			_ = os.RemoveAll(path)
 			continue
 		}

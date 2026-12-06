@@ -17,6 +17,7 @@ const GiB int64 = 1 << 30
 const pipelineVersion = "hls-v2"
 
 type prefixKey struct{}
+type expectedAssetKey struct{}
 type reservationKey struct{}
 type reservationTicket struct{ remaining int64 }
 
@@ -370,3 +371,13 @@ func (m *mediaCoordinator) grantLocked(e *cachedMedia, a *adapter) {
 	a.mediaMu.Unlock()
 }
 func removeInput(dir string) { _ = os.RemoveAll(filepath.Join(dir, "input")) }
+
+func (e *cachedMedia) watched(now time.Time) bool {
+	for id, until := range e.viewers {
+		if until.After(now) {
+			return true
+		}
+		delete(e.viewers, id)
+	}
+	return false
+}

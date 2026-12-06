@@ -111,6 +111,7 @@ type cachedMedia struct {
 	done          chan struct{}
 	streamErr     error
 	leases        map[string]time.Time
+	viewers       map[string]time.Time
 	size          int64
 	ready         chan struct{}
 	resume        func(context.Context) error
@@ -179,9 +180,19 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 		m.foregroundUntil = time.Now().Add(3 * time.Second)
 	}
 	if !bg {
+		targetToken := ""
+		u, _ := url.Parse(page)
+		ids := pagePath.FindStringSubmatch(u.Path)
+		if len(ids) > 1 {
+			a.mediaMu.Lock()
+			if r := a.guestResults[fmt.Sprintf("%s/%d/%s", ids[1], n, requestedQuality(ctx))]; r != nil {
+				targetToken = mediaToken(r.MediaURL)
+			}
+			a.mediaMu.Unlock()
+		}
 		for _, entry := range m.files {
-			if entry.active && entry.background && entry.cancel != nil {
-				if entry.requestKey == key {
+			if entry.active && entry.background && !entry.watched(time.Now()) && entry.cancel != nil {
+				if entry.requestKey == key || targetToken != "" && entry.token == targetToken {
 					entry.background = false
 					entry.wantFull = true
 					continue
@@ -370,6 +381,7 @@ func (a *adapter) serveLease(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Query().Get("release") == "1" {
 		delete(e.leases, a.profileID+"/"+lease)
+		delete(e.viewers, a.profileID+"/"+lease)
 		if len(e.leases) == 0 && !e.demand.IsZero() {
 			e.recentUntil = time.Now().Add(2 * time.Hour)
 		}
@@ -378,10 +390,21 @@ func (a *adapter) serveLease(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		e.leases[a.profileID+"/"+lease] = time.Now().Add(90 * time.Second)
+		if r.URL.Query().Get("purpose") == "watch" {
+			if e.viewers == nil {
+				e.viewers = map[string]time.Time{}
+			}
+			e.viewers[a.profileID+"/"+lease] = time.Now().Add(90 * time.Second)
+			if e.background {
+				m.markDemandLocked(e, a)
+			}
+			e.background = false
+			e.wantFull = true
+		}
 		if r.URL.Query().Get("buffering") == "1" {
 			m.foregroundUntil = time.Now().Add(10 * time.Second)
 			for _, other := range m.files {
-				if other != e && other.active && other.background && other.cancel != nil {
+				if other != e && other.active && other.background && !other.watched(time.Now()) && other.cancel != nil {
 					other.cancel()
 				}
 			}

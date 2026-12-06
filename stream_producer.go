@@ -33,6 +33,9 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 	if pb.VideoID == "" && pb.EpisodeID == "" {
 		asset = canonicalMediaKey(identity.Series+fmt.Sprint(identity.Episode), "", q, stream.Codec)
 	}
+	if expected, _ := ctx.Value(expectedAssetKey{}).(string); expected != "" && expected != asset {
+		return "", errors.New("官方媒体身份已变化，请重新准备")
+	}
 	m := a.mediaCoordinator()
 	m.Lock()
 	var entry *cachedMedia
@@ -126,11 +129,9 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 		entry.record = &packageRecord{Owner: a.profileID, Key: key, Asset: asset, Used: entry.used, Result: inspection{SeriesID: identity.Series, CurrentEpisode: identity.Episode, State: "media_ready", MediaURL: "/api/media/" + entry.token + "/index.m3u8", MediaType: "hls", DurationSeconds: pb.DurationSeconds, Quality: q, Qualities: choices, Fallback: fallback, Notes: []string{}}}
 	}
 	entry.resume = func(work context.Context) error {
-		work = context.WithValue(work, qualityKey{}, q)
-		work = context.WithValue(work, mediaIdentityKey{}, identity)
-		_, err := a.prepareStream(work, pb)
-		return err
+		return a.resumeOfficial(work, identity, asset, entry.record.Result.MediaURL, q)
 	}
+
 	m.grantLocked(entry, a)
 	entry.record.Asset = asset
 	entry.size = preparationReservation
@@ -433,6 +434,9 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 				continue
 			}
 			productionErr = err
+			if ctx.Err() != nil {
+				productionErr = ctx.Err()
+			}
 			return
 		}
 		playlist, e := publishSegments(stage, entry.path, verified)
@@ -458,4 +462,24 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 func readPlaylist(dir string) string {
 	b, _ := os.ReadFile(filepath.Join(dir, "index.m3u8"))
 	return string(b)
+}
+
+// Refresh official access and signed URLs before extending an existing timeline.
+func (a *adapter) resumeOfficial(work context.Context, identity mediaIdentity, asset, url, q string) error {
+	work = context.WithValue(work, qualityKey{}, q)
+	work = context.WithValue(work, expectedAssetKey{}, asset)
+	var result *inspection
+	var err error
+	if a.prepare != nil {
+		result, err = a.prepare(work, identity.Series, identity.Episode)
+	} else {
+		result, err = a.inspectGuestRaw(work, identity.Series, identity.Episode)
+	}
+	if err != nil {
+		return err
+	}
+	if result == nil || result.State != "media_ready" || result.MediaURL != url {
+		return errors.New("首段续播需要重新准备，请重试")
+	}
+	return nil
 }

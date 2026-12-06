@@ -230,3 +230,10 @@ test('homepage warms 30 then 50 candidates and details raise prefix priority',as
  await expect.poll(()=>snapshots.some(s=>s.items.some(c=>c.id===drama.id&&c.priority===2&&c.seconds===12))).toBe(true);
  expect(snapshots.every(s=>s.items.length<=50)).toBe(true);
 });
+
+test('switching while full promotion is pending uses foreground preparation',async({page})=>{
+ const clip=await readFile('/tmp/hongguo-ui-test.mp4');let promotionPending=false,foregroundNext=0;let release!:()=>void;const blocked=new Promise<void>(r=>release=r);
+ await page.route('**/api/inspect*',async route=>{const u=new URL(route.request().url()),n=u.searchParams.get('episode');const bg=u.searchParams.get('prefetch')==='1';if(n==='2'&&bg&&u.searchParams.get('scope')!=='prefix'){promotionPending=true;await blocked;await route.fulfill({status:502,json:{error:'test temporary failure'}}).catch(()=>{});return}if(n==='2'&&!bg)foregroundNext++;await route.fulfill({json:{state:'media_ready',mediaUrl:`/api/media/lifecycle-${n}`,durationSeconds:24,quality:'1080p',qualities:['1080p']}}).catch(()=>{})});
+ await page.route('**/api/media/lifecycle-*',route=>route.fulfill({body:clip,contentType:'video/mp4'}));
+ try{await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();const video=page.locator('.watch-view video');await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.readyState)).toBeGreaterThanOrEqual(2);await video.evaluate((v:HTMLVideoElement)=>{v.currentTime=11;void v.play()});await expect.poll(()=>promotionPending,{timeout:14000}).toBe(true);await page.getByRole('button',{name:'播放第 2 集',exact:true}).click();await expect.poll(()=>foregroundNext).toBe(1);await expect(video).toHaveAttribute('src','/api/media/lifecycle-2');release();await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0)}finally{release()}
+});

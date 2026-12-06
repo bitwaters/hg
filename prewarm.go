@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sort"
 	"strconv"
@@ -16,13 +17,19 @@ type warmCandidate struct {
 	Priority int    `json:"priority"`
 	Seconds  int    `json:"seconds"`
 }
+type warmRetry struct {
+	Attempts int
+	At       time.Time
+}
 type warmSession struct {
-	owner   *adapter
-	updated time.Time
-	quality string
-	items   []warmCandidate
-	done    map[string]bool
-	active  map[string]context.CancelFunc
+	generation uint64
+	retries    map[string]warmRetry
+	owner      *adapter
+	updated    time.Time
+	quality    string
+	items      []warmCandidate
+	done       map[string]bool
+	active     map[string]context.CancelFunc
 }
 type warmRequest struct {
 	Session string          `json:"session"`
@@ -71,14 +78,16 @@ func (a *adapter) servePrewarm(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 429, map[string]string{"error": "预热会话已满"})
 			return
 		}
-		s = &warmSession{owner: a, done: map[string]bool{}, active: map[string]context.CancelFunc{}}
+		s = &warmSession{owner: a, done: map[string]bool{}, active: map[string]context.CancelFunc{}, retries: map[string]warmRetry{}}
 		m.warming[key] = s
 	}
 	if s.quality != in.Quality {
 		for _, cancel := range s.active {
 			cancel()
 		}
+		s.generation++
 		s.done = map[string]bool{}
+		s.retries = map[string]warmRetry{}
 	}
 	s.quality = in.Quality
 	s.updated = time.Now()
@@ -95,10 +104,16 @@ func (a *adapter) servePrewarm(w http.ResponseWriter, r *http.Request) {
 			cancel()
 		}
 	}
+	for k := range s.retries {
+		if !keep[k] {
+			delete(s.retries, k)
+		}
+	}
 	// Keep the completed snapshot bounded as recommendation sessions change.
 	for k := range s.done {
 		if !keep[k] {
 			delete(s.done, k)
+			delete(s.retries, k)
 		}
 	}
 	for _, e := range m.files {
@@ -140,7 +155,7 @@ func (m *mediaCoordinator) runWarmQueue() {
 		for _, s := range m.warming {
 			for _, c := range s.items {
 				key := warmKey(c)
-				if !s.done[key] && s.active[key] == nil {
+				if !s.done[key] && s.active[key] == nil && s.retryable(key, now) {
 					options = append(options, choice{s, c})
 				}
 			}
@@ -158,6 +173,7 @@ func (m *mediaCoordinator) runWarmQueue() {
 		pick := options[0]
 		s, c := pick.s, pick.c
 		key := warmKey(c)
+		generation := s.generation
 		ctx, cancel := context.WithTimeout(context.Background(), 160*time.Second)
 		ctx = context.WithValue(ctx, qualityKey{}, s.quality)
 		ctx = context.WithValue(ctx, backgroundKey{}, true)
@@ -187,17 +203,43 @@ func (m *mediaCoordinator) runWarmQueue() {
 						m.Unlock()
 					}
 				}
+				m.Lock()
+				if entry != nil && entry.streamErr != nil {
+					err = entry.streamErr
+				}
+				m.Unlock()
 			}
 			m.Lock()
 			delete(s.active, key)
 			m.warmActive--
-			if err == nil && ctx.Err() == nil && result != nil && result.State == "media_ready" {
-				s.done[key] = true
-			} else { // A failed item waits for the next snapshot instead of spinning requests.
-				s.done[key] = true
+			if generation == s.generation {
+				s.finish(key, err == nil && ctx.Err() == nil && result != nil && result.State == "media_ready", errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled, time.Now())
 			}
+
 			m.Unlock()
 			cancel()
 		}()
 	}
+}
+
+func (s *warmSession) retryable(key string, now time.Time) bool {
+	r := s.retries[key]
+	return r.Attempts < 3 && !now.Before(r.At)
+}
+func (s *warmSession) finish(key string, success, canceled bool, now time.Time) {
+	if success {
+		s.done[key] = true
+		delete(s.retries, key)
+		return
+	}
+	if s.retries == nil {
+		s.retries = map[string]warmRetry{}
+	}
+	r := s.retries[key]
+	if !canceled {
+		r.Attempts++
+	}
+	delay := time.Duration(1<<min(r.Attempts, 3)) * 5 * time.Second
+	r.At = now.Add(delay)
+	s.retries[key] = r
 }

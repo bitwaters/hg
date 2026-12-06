@@ -33,7 +33,7 @@ export function Watch({ initial, initialEpisode, library, updateLibrary, onClose
   const preloadRef=useRef(preloadEnabled);preloadRef.current=preloadEnabled;
   const prefetchRetry=useRef({count:0,at:0});
   const switchPosition=useRef<{episode:number;seconds:number}|null>(null);
-  const prefetch=useRef<{key:string;controller:AbortController;promise:Promise<Playback>;result?:Playback;full?:boolean}|null>(null);
+  const prefetch=useRef<{key:string;controller:AbortController;promise:Promise<Playback>;result?:Playback;full?:boolean;promoting?:boolean}|null>(null);
   const mediaRef=useRef(media);mediaRef.current=media;
   const cancelPrefetch=()=>{warmer.current?.stop();warmer.current=null;prefetch.current?.controller.abort();const url=prefetch.current?.result?.mediaUrl;if(url)void fetch(`/api/media-lease?lease=${leaseID.current}&media=${encodeURIComponent(url)}&release=1`,{method:'POST',keepalive:true}).catch(()=>{});prefetch.current=null;setPreloadStatus('')};
   const [mediaEpisode, setMediaEpisode] = useState(0);
@@ -91,7 +91,7 @@ export function Watch({ initial, initialEpisode, library, updateLibrary, onClose
     const target=`${detail.id}/${episode}/${quality}`;
     if(prefetch.current&&prefetch.current.key!==target)cancelPrefetch();
     const ready=prefetch.current?.key===target && prefetch.current.full ? prefetch.current.result : undefined;
-    const request=ready ? Promise.resolve(ready) : preparePlayback(`/api/inspect?mode=guest&input=${detail.id}&episode=${episode}&quality=${encodeURIComponent(quality)}`, controller.signal, p => {
+    const request=preparePlayback(`/api/inspect?mode=guest&input=${detail.id}&episode=${episode}&quality=${encodeURIComponent(quality)}`, controller.signal, p => {
       if (!controller.signal.aborted && current === requestID.current) setProgress(p);
     })
     ;request.then(result => {
@@ -113,7 +113,7 @@ export function Watch({ initial, initialEpisode, library, updateLibrary, onClose
   }, [detail, episode, retry, quality]);
 
   useEffect(()=>{
-    const renew=()=>{const stalled=artRef.current?.video&&!artRef.current.video.paused&&artRef.current.video.readyState<3;for(const url of [mediaRef.current,prefetch.current?.result?.mediaUrl])if(url)void fetch(`/api/media-lease?lease=${leaseID.current}&media=${encodeURIComponent(url)}&buffering=${stalled?1:0}`,{method:'POST'}).catch(()=>{})};
+    const renew=()=>{const stalled=artRef.current?.video&&!artRef.current.video.paused&&artRef.current.video.readyState<3;for(const url of [mediaRef.current,prefetch.current?.result?.mediaUrl])if(url)void fetch(`/api/media-lease?lease=${leaseID.current}&media=${encodeURIComponent(url)}&purpose=${url===mediaRef.current?'watch':'warm'}&buffering=${stalled&&url===mediaRef.current?1:0}`,{method:'POST'}).catch(()=>{})};
     const timer=window.setInterval(renew,5000);renew();
     const hide=()=>{if(document.hidden)cancelPrefetch()};document.addEventListener('visibilitychange',hide);
     return()=>{clearInterval(timer);document.removeEventListener('visibilitychange',hide);if(media)void fetch(`/api/media-lease?lease=${leaseID.current}&media=${encodeURIComponent(media)}&release=1`,{method:'POST',keepalive:true}).catch(()=>{})};
@@ -162,13 +162,13 @@ export function Watch({ initial, initialEpisode, library, updateLibrary, onClose
       if(continuous.current>=2&&prefetch.current?.full&&video.currentTime>=10){const distant=nextEpisode(detailRef.current?.episodes||[],episode+1);if(distant){continuous.current=0;void updatePrewarm(leaseID.current,quality,[{id:initial.id,episode:distant.number,priority:6,seconds:12}]).catch(()=>{})}}
       const connection=(navigator as Navigator & {connection?:{saveData?:boolean;effectiveType?:string}}).connection;
       const buffered=Array.from({length:video.buffered.length},(_,i)=>video.buffered.start(i)<=video.currentTime && video.buffered.end(i)>=video.currentTime ? video.buffered.end(i)-video.currentTime : 0).reduce((a,b)=>Math.max(a,b),0);
-      if(next&&preloadRef.current&&prefetch.current?.result&&!prefetch.current.full&&video.currentTime>=10&&!video.paused&&buffered>=Math.min(5*video.playbackRate,(durationRef.current||video.duration)-video.currentTime)){
-        const job=prefetch.current;job.full=true;job.promise=preparePlayback(`/api/inspect?mode=guest&input=${initial.id}&episode=${next.number}&quality=${encodeURIComponent(quality)}&prefetch=1`,job.controller.signal,()=>{}).then(result=>{if(result.state!=='media_ready'||!result.mediaUrl)throw new Error('下一集补齐失败');job.result=result;return result}).catch(e=>{if(prefetch.current===job)cancelPrefetch();throw e});void job.promise.catch(()=>{});
+      if(next&&preloadRef.current&&prefetch.current?.result&&!prefetch.current.full&&!prefetch.current.promoting&&video.currentTime>=10&&!video.paused&&buffered>=Math.min(5*video.playbackRate,(durationRef.current||video.duration)-video.currentTime)){
+        const job=prefetch.current;job.promoting=true;job.promise=preparePlayback(`/api/inspect?mode=guest&input=${initial.id}&episode=${next.number}&quality=${encodeURIComponent(quality)}&prefetch=1`,job.controller.signal,()=>{}).then(result=>{if(result.state!=='media_ready'||!result.mediaUrl)throw new Error('下一集补齐失败');job.result=result;job.full=true;job.promoting=false;return result}).catch(e=>{if(prefetch.current===job){const aborted=job.controller.signal.aborted;cancelPrefetch();if(!aborted){prefetchRetry.current.count++;prefetchRetry.current.at=Date.now()+15000}}throw e});void job.promise.catch(()=>{});
       }
       if(!next||!preloadRef.current||prefetch.current||Date.now()<prefetchRetry.current.at||prefetchRetry.current.count>=2||!shouldPreload({elapsed:(Date.now()-playingStarted)/1000,paused:video.paused,hidden:document.hidden,saveData:!!connection?.saveData,slow:connection?.effectiveType==='2g',buffered,remaining:(durationRef.current||video.duration)-video.currentTime,speed:video.playbackRate,estimate:estimate.current}))return;
       const controller=new AbortController(),key=`${initial.id}/${next.number}/${quality}`;
       setPreloadStatus('正在准备下一集');
-      const job={key,controller,promise:Promise.resolve({state:''} as Playback),result:undefined as Playback|undefined,full:false};prefetch.current=job;
+      const job={key,controller,promise:Promise.resolve({state:''} as Playback),result:undefined as Playback|undefined,full:false,promoting:false};prefetch.current=job;
       job.promise=preparePlayback(`/api/inspect?mode=guest&input=${initial.id}&episode=${next.number}&quality=${encodeURIComponent(quality)}&prefetch=1&scope=prefix&seconds=12`,controller.signal,()=>{}).then(result=>{
         if(result.state!=='media_ready'||!result.mediaUrl)throw new Error('下一集未就绪');job.result=result;if(prefetch.current===job){warmer.current?.stop();warmer.current=warmStream(result.mediaUrl);setPreloadStatus('下一集已就绪')}return result;
       }).catch(e=>{if(prefetch.current===job){setPreloadStatus(controller.signal.aborted?'':'下一集将按需准备');prefetch.current=null;if(!controller.signal.aborted){prefetchRetry.current.count++;prefetchRetry.current.at=Date.now()+15000;}}throw e});
