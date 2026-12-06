@@ -74,6 +74,9 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 				m.metrics.SharedHits++
 			}
 			bg, _ := ctx.Value(backgroundKey{}).(bool)
+			if bg && !e.active && !e.record.Complete && prefixSeconds(ctx) > 0 && !e.watched(time.Now()) {
+				e.background = true
+			}
 			if !bg {
 				m.markDemandLocked(e, a)
 				e.background = false

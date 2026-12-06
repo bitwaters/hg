@@ -51,3 +51,21 @@ func TestCompletedManifestIsVOD(t *testing.T) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 }
+
+func TestInterruptedManifestCannotWaitForever(t *testing.T) {
+	a, m := testCache(t)
+	e := cacheEntry(t, m, "interrupted", packageRecord{PrefixSeconds: 12}, 0)
+	e.owner = a
+	os.WriteFile(filepath.Join(e.path, "index.m3u8"), []byte("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n"), 0600)
+	w := httptest.NewRecorder()
+	a.serveSegment(w, httptest.NewRequest("GET", "/api/media/interrupted/index.m3u8", nil), "interrupted", "index.m3u8")
+	if w.Code != 503 {
+		t.Fatal("dead producer advertised healthy manifest", w.Code)
+	}
+	e.background = true
+	w = httptest.NewRecorder()
+	a.serveSegment(w, httptest.NewRequest("GET", "/api/media/interrupted/index.m3u8", nil), "interrupted", "index.m3u8")
+	if w.Code != 200 {
+		t.Fatal("intentional warm prefix rejected", w.Code)
+	}
+}

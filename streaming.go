@@ -106,6 +106,12 @@ func (a *adapter) serveSegment(w http.ResponseWriter, r *http.Request, token, na
 		return
 	}
 	complete := entry.record.Complete
+	if !entry.active && !entry.record.Complete && !entry.promoting && !entry.background {
+		m.Unlock()
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "视频生产已中断，需要重新准备", http.StatusServiceUnavailable)
+		return
+	}
 	path := filepath.Join(entry.path, name)
 	entry.readers++
 	defer func() { m.Lock(); entry.readers--; m.Unlock() }()

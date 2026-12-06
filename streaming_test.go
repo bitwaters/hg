@@ -59,7 +59,7 @@ func TestSegmentRouteRejectsPrivateFilesAndCrossOwner(t *testing.T) {
 	b.coordinator = m
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "index.m3u8"), []byte("#EXTM3U"), 0600)
-	m.files["token"] = &cachedMedia{owner: a, path: dir, record: &packageRecord{}}
+	m.files["token"] = &cachedMedia{owner: a, path: dir, record: &packageRecord{Complete: true}}
 	for _, c := range []struct {
 		owner  *adapter
 		name   string
