@@ -1,0 +1,37 @@
+name: hongguo
+services:
+  hongguo:
+    image: hongguo:local
+    build:
+      context: .
+    restart: unless-stopped
+    init: true
+    environment:
+      HONGGUO_LISTEN_ADDR: 0.0.0.0
+      HONGGUO_PUBLIC_URL: ${HONGGUO_PUBLIC_URL:-http://127.0.0.1:17890}
+      HONGGUO_STREAMING: "1"
+      GOMAXPROCS: "2"
+      GOMEMLIMIT: 1536MiB
+    ports:
+      - "127.0.0.1:${HONGGUO_PORT:-17890}:17890"
+    volumes:
+      - cache:/app/.cache
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: 2.0
+    mem_limit: 3g
+    mem_reservation: 1g
+    pids_limit: 128
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+volumes:
+  cache:

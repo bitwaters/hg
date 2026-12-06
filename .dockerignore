@@ -1,0 +1,14 @@
+.git
+.cache
+**/.cache
+**/node_modules
+**/test-results
+**/playwright-report
+.env
+.env.*
+!.env.example
+bin
+*.log
+.DS_Store
+openspec
+docs

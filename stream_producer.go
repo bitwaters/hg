@@ -1,0 +1,461 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"github.com/beilunyang/openhongguo/sdk"
+	"github.com/beilunyang/openhongguo/sdk/model"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string, error) {
+	identity, ok := ctx.Value(mediaIdentityKey{}).(mediaIdentity)
+	if !ok {
+		return "", errors.New("媒体身份缺失")
+	}
+	stream, err := selectPlayback(pb, requestedQuality(ctx))
+	if err != nil {
+		return "", err
+	}
+	if ffmpegPath() == "" {
+		return "", errors.New("未找到FFmpeg")
+	}
+	q, choices, fallback := playbackChoices(pb, requestedQuality(ctx))
+	key := fmt.Sprintf("%s/%d/%s", identity.Series, identity.Episode, q)
+	asset := canonicalMediaKey(pb.VideoID, pb.EpisodeID, q, stream.Codec)
+	if pb.VideoID == "" && pb.EpisodeID == "" {
+		asset = canonicalMediaKey(identity.Series+fmt.Sprint(identity.Episode), "", q, stream.Codec)
+	}
+	m := a.mediaCoordinator()
+	m.Lock()
+	var entry *cachedMedia
+	for _, e := range m.files {
+		if e.evicting || e.record == nil {
+			continue
+		}
+		match := e.record.Asset == asset || e.owner == a && e.record.Asset == "" && e.record.Key == key
+		if !match {
+			continue
+		}
+		if e.streamErr == nil && e.active && !validFirstSegment(e.path) && e.ready != nil {
+			m.grantLocked(e, a)
+			if prefixSeconds(ctx) == 0 {
+				e.wantFull = true
+			}
+			bg, _ := ctx.Value(backgroundKey{}).(bool)
+			if !bg {
+				e.background = false
+				m.markDemandLocked(e, a)
+			}
+			ready, done, url := e.ready, e.done, e.record.Result.MediaURL
+			m.Unlock()
+			select {
+			case <-ready:
+				return url, nil
+			case <-done:
+				return "", errors.New("共享视频准备失败")
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		if e.streamErr == nil && (e.record.Complete || e.active || e.record.PrefixSeconds > 0) && validFirstSegment(e.path) {
+			m.grantLocked(e, a)
+			if e.owner != a {
+				m.metrics.SharedHits++
+			}
+			bg, _ := ctx.Value(backgroundKey{}).(bool)
+			if !bg {
+				m.markDemandLocked(e, a)
+				e.background = false
+			}
+			if prefixSeconds(ctx) == 0 {
+				e.wantFull = true
+			}
+			if e.record.Complete || e.active || prefixSeconds(ctx) > 0 {
+				u := e.record.Result.MediaURL
+				m.Unlock()
+				return u, nil
+			}
+			m.metrics.Promotions++
+			entry = e
+			break
+		}
+		if !e.active && e.readers == 0 && len(e.leases) == 0 {
+			entry = e
+			break
+		}
+	}
+	if entry != nil && entry.streamErr != nil {
+		old := entry
+		token := randomToken()
+		dir := filepath.Join(m.dir, token)
+		if err = os.MkdirAll(dir, 0700); err != nil {
+			m.Unlock()
+			return "", err
+		}
+		if _, statErr := os.Stat(filepath.Join(old.path, "input")); statErr == nil {
+			if err = os.Rename(filepath.Join(old.path, "input"), filepath.Join(dir, "input")); err != nil {
+				_ = os.RemoveAll(dir)
+				m.Unlock()
+				return "", err
+			}
+		}
+		old.pin = time.Time{}
+		m.removeLocked(old)
+		entry = &cachedMedia{owner: a, token: token, path: dir, used: time.Now()}
+		m.files[token] = entry
+	}
+	if entry == nil {
+		token := randomToken()
+		dir := filepath.Join(m.dir, token)
+		if err = os.MkdirAll(dir, 0700); err != nil {
+			m.Unlock()
+			return "", err
+		}
+		entry = &cachedMedia{owner: a, token: token, path: dir, used: time.Now()}
+		m.files[token] = entry
+	}
+	if entry.record == nil {
+		entry.record = &packageRecord{Owner: a.profileID, Key: key, Asset: asset, Used: entry.used, Result: inspection{SeriesID: identity.Series, CurrentEpisode: identity.Episode, State: "media_ready", MediaURL: "/api/media/" + entry.token + "/index.m3u8", MediaType: "hls", DurationSeconds: pb.DurationSeconds, Quality: q, Qualities: choices, Fallback: fallback, Notes: []string{}}}
+	}
+	entry.resume = func(work context.Context) error {
+		work = context.WithValue(work, qualityKey{}, q)
+		work = context.WithValue(work, mediaIdentityKey{}, identity)
+		_, err := a.prepareStream(work, pb)
+		return err
+	}
+	m.grantLocked(entry, a)
+	entry.record.Asset = asset
+	entry.size = preparationReservation
+	m.transferReservationLocked(ctx)
+	entry.active = true
+	entry.wantFull = prefixSeconds(ctx) == 0
+	entry.background, _ = ctx.Value(backgroundKey{}).(bool)
+	if !entry.background {
+		m.markDemandLocked(entry, a)
+	}
+	entry.requestKey = fmt.Sprintf("%s/%s/%d/%s", a.profileID, officialOrigin+"/player/"+identity.Series, identity.Episode, requestedQuality(ctx))
+	if job := m.jobs[entry.requestKey+"/prefix"]; job != nil && !job.bg {
+		entry.wantFull = true
+		entry.background = false
+		m.markDemandLocked(entry, a)
+	}
+	entry.streamErr = nil
+	entry.pin = time.Now().Add(90 * time.Second)
+	producer, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	entry.cancel = cancel
+	entry.done = make(chan struct{})
+	done := entry.done
+	if err = writePackage(entry.path, *entry.record); err != nil {
+		entry.active = false
+		cancel()
+		close(done)
+		m.Unlock()
+		return "", err
+	}
+	ready := make(chan struct{})
+	entry.ready = ready
+	alreadyReady := validFirstSegment(entry.path)
+	if alreadyReady {
+		close(ready)
+	}
+	m.Unlock()
+	go a.produceStream(producer, cancel, entry, pb, stream, prefixSeconds(ctx), ready, alreadyReady)
+	reportPreparation(ctx, "processing")
+	select {
+	case <-ready:
+		return entry.record.Result.MediaURL, nil
+	case <-ctx.Done():
+		cancel()
+		<-done
+		return "", ctx.Err()
+	case <-done:
+		m.Lock()
+		err := entry.streamErr
+		u := entry.record.Result.MediaURL
+		m.Unlock()
+		if err == nil {
+			return u, nil
+		}
+		return "", errors.New("渐进准备失败")
+	}
+}
+
+// Closed segments are immutable. A continuation generation must reproduce every
+// already published byte before its manifest is allowed to extend the timeline.
+func publishSegments(stage, dest string, verified map[string]bool) (string, error) {
+	b, err := os.ReadFile(filepath.Join(stage, "index.m3u8"))
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	playlist := string(b)
+	names := []string{"init.mp4"}
+	for _, line := range strings.Split(playlist, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			if !segmentName.MatchString(line) {
+				return "", errors.New("无效的分段名称")
+			}
+			names = append(names, line)
+		}
+	}
+	old, _ := os.ReadFile(filepath.Join(dest, "index.m3u8"))
+	oldNames := []string{}
+	for _, line := range strings.Split(string(old), "\n") {
+		if segmentName.MatchString(line) && strings.HasSuffix(line, ".m4s") {
+			oldNames = append(oldNames, line)
+		}
+	}
+	if len(names)-1 < len(oldNames) {
+		return "", nil
+	}
+	for _, name := range names {
+		if verified[name] {
+			continue
+		}
+		data, e := os.ReadFile(filepath.Join(stage, name))
+		if e != nil {
+			return "", e
+		}
+		existing, e := os.ReadFile(filepath.Join(dest, name))
+		if e == nil {
+			if !bytes.Equal(existing, data) {
+				return "", errors.New("首段时间轴校验失败，需要重新准备")
+			}
+		} else if os.IsNotExist(e) {
+			if e = os.WriteFile(filepath.Join(dest, name+".part"), data, 0600); e != nil {
+				return "", e
+			}
+			if e = os.Rename(filepath.Join(dest, name+".part"), filepath.Join(dest, name)); e != nil {
+				return "", e
+			}
+		} else {
+			return "", e
+		}
+		verified[name] = true
+	}
+	if err = os.WriteFile(filepath.Join(dest, "index.m3u8.part"), b, 0600); err != nil {
+		return "", err
+	}
+	if err = os.Rename(filepath.Join(dest, "index.m3u8.part"), filepath.Join(dest, "index.m3u8")); err != nil {
+		return "", err
+	}
+	return playlist, nil
+}
+func playlistSeconds(s string) float64 {
+	total := 0.0
+	for _, line := range strings.Split(s, "\n") {
+		if strings.HasPrefix(line, "#EXTINF:") {
+			n, _ := strconv.ParseFloat(strings.Split(strings.TrimPrefix(line, "#EXTINF:"), ",")[0], 64)
+			total += n
+		}
+	}
+	return total
+}
+func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, entry *cachedMedia, pb *model.Playback, stream model.Stream, seconds int, ready chan struct{}, readyOnce bool) {
+	m := a.mediaCoordinator()
+	start := time.Now()
+	var productionErr error
+	complete := false
+	prefixReady := false
+	stage := filepath.Join(entry.path, "work")
+	defer func() {
+		cancel()
+		_ = os.RemoveAll(stage)
+		m.Lock()
+		entry.active = false
+		entry.streamErr = productionErr
+		if complete {
+			entry.record.Complete = true
+			entry.record.PrefixSeconds = 0
+			removeInput(entry.path)
+		} else if prefixReady {
+			entry.record.Complete = false
+			entry.record.PrefixSeconds = max(1, int(playlistSeconds(readPlaylist(entry.path))))
+			m.metrics.PrefixReady++
+		}
+		if productionErr != nil {
+			m.metrics.ProductionErrors++
+			if !readyOnce {
+				entry.pin = time.Time{}
+			}
+			for owner := range entry.grants {
+				owner.mediaMu.Lock()
+				delete(owner.mediaFiles, entry.token)
+				for k, v := range owner.guestResults {
+					if strings.Contains(v.MediaURL, "/"+entry.token+"/") {
+						delete(owner.guestResults, k)
+					}
+				}
+				owner.mediaMu.Unlock()
+			}
+		}
+		entry.record.CompleteMS = time.Since(start).Milliseconds()
+		entry.size = packageSize(entry.path)
+		m.persistEntryLocked(entry)
+		close(entry.done)
+		m.Unlock()
+	}()
+	codec := strings.ToLower(stream.Codec)
+	copyTracks := strings.Contains(codec, "264") || strings.Contains(codec, "avc")
+	var keyHex string
+	if pb.Protected {
+		k, e := sdk.ContentKey(pb)
+		if e != nil {
+			productionErr = errors.New("媒体材料无法处理")
+			return
+		}
+		keyHex = k.Hex
+	}
+	input, err := newRangeInput(ctx, stream.URL, filepath.Join(entry.path, "input"), m.network)
+	if err != nil {
+		productionErr = err
+		return
+	}
+	input.observe = func(n int64, reused bool) {
+		m.Lock()
+		if reused {
+			m.metrics.InputReusedBytes += n
+		} else {
+			m.metrics.InputDownloadedBytes += n
+		}
+		m.Unlock()
+	}
+	proxy := input.server()
+	defer proxy.Close()
+	for {
+		_ = os.RemoveAll(stage)
+		if productionErr = os.MkdirAll(stage, 0700); productionErr != nil {
+			return
+		}
+		slots := m.processing
+		if copyTracks {
+			slots = m.remux
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			productionErr = ctx.Err()
+			return
+		}
+		runCtx, stop := context.WithCancel(ctx)
+		args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-protocol_whitelist", "file,http,tcp,crypto", "-rw_timeout", "30000000"}
+		if keyHex != "" {
+			args = append(args, "-decryption_key", keyHex)
+		}
+		args = append(args, "-i", proxy.URL, "-map", "0:v:0", "-map", "0:a:0?", "-t", "600")
+		if copyTracks {
+			args = append(args, "-c", "copy")
+		} else {
+			args = append(args, "-threads", "1", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25", "-pix_fmt", "yuv420p", "-force_key_frames", "expr:gte(t,n_forced*2)", "-c:a", "aac")
+		}
+		args = append(args, "-f", "hls", "-hls_time", "2", "-hls_list_size", "0", "-hls_playlist_type", "event", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4", "-hls_flags", "temp_file+independent_segments", "-hls_segment_filename", filepath.Join(stage, "seg%06d.m4s"), filepath.Join(stage, "index.m3u8"))
+		cmd := exec.CommandContext(runCtx, ffmpegPath(), args...)
+		err = cmd.Start()
+		if err != nil {
+			stop()
+			<-slots
+			productionErr = err
+			return
+		}
+		finished := make(chan error, 1)
+		go func() { finished <- cmd.Wait() }()
+		ticker := time.NewTicker(80 * time.Millisecond)
+		verified := map[string]bool{}
+		stoppedPrefix := false
+		running := true
+		for running {
+			select {
+			case err = <-finished:
+				running = false
+			case <-ticker.C:
+				if packageSize(entry.path) > preparationReservation {
+					stop()
+					productionErr = errors.New("单集缓存超出预留空间")
+				}
+				if productionErr == nil {
+					playlist, e := publishSegments(stage, entry.path, verified)
+					if e != nil {
+						productionErr = e
+						stop()
+					} else if playlist != "" {
+						m.Lock()
+						if !readyOnce && validFirstSegment(entry.path) {
+							readyOnce = true
+							entry.record.FirstMS = time.Since(start).Milliseconds()
+							close(ready)
+						}
+						wantFull := entry.wantFull
+						m.Unlock()
+						if seconds > 0 && !wantFull && playlistSeconds(playlist) >= float64(seconds) && !strings.Contains(playlist, "#EXT-X-ENDLIST") {
+							stoppedPrefix = true
+							prefixReady = true
+							stop()
+							err = <-finished
+							running = false
+						}
+					}
+				}
+			}
+		}
+		ticker.Stop()
+		stop()
+		<-slots
+		if productionErr != nil {
+			return
+		}
+		if stoppedPrefix {
+			m.Lock()
+			wantFull := entry.wantFull
+			if wantFull {
+				m.metrics.Promotions++
+			}
+			m.Unlock()
+			if wantFull {
+				seconds = 0
+				continue
+			}
+			return
+		}
+		if err != nil {
+			if copyTracks && !readyOnce && ctx.Err() == nil {
+				copyTracks = false
+				continue
+			}
+			productionErr = err
+			return
+		}
+		playlist, e := publishSegments(stage, entry.path, verified)
+		if e != nil {
+			productionErr = e
+			return
+		}
+		if !validFirstSegment(entry.path) || !strings.Contains(playlist, "#EXT-X-ENDLIST") || !validPackageSegments(entry.path, playlist) {
+			productionErr = errors.New("分段列表未完整生成")
+			return
+		}
+		m.Lock()
+		if !readyOnce {
+			readyOnce = true
+			entry.record.FirstMS = time.Since(start).Milliseconds()
+			close(ready)
+		}
+		m.Unlock()
+		complete = true
+		return
+	}
+}
+func readPlaylist(dir string) string {
+	b, _ := os.ReadFile(filepath.Join(dir, "index.m3u8"))
+	return string(b)
+}

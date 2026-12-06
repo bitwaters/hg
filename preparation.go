@@ -1,0 +1,509 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"github.com/beilunyang/openhongguo/sdk/model"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type qualityKey struct{}
+type backgroundKey struct{}
+
+func requestedQuality(ctx context.Context) string {
+	q, _ := ctx.Value(qualityKey{}).(string)
+	if q == "" {
+		return "best"
+	}
+	return q
+}
+func playbackRequestContext(r *http.Request) context.Context {
+	q := r.URL.Query().Get("quality")
+	if q == "" {
+		q = "best"
+	}
+	ctx := context.WithValue(r.Context(), qualityKey{}, q)
+	if r.URL.Query().Get("scope") == "prefix" {
+		n, _ := strconv.Atoi(r.URL.Query().Get("seconds"))
+		if n < 8 {
+			n = 8
+		}
+		if n > 15 {
+			n = 15
+		}
+		ctx = context.WithValue(ctx, prefixKey{}, n)
+	}
+	return context.WithValue(ctx, backgroundKey{}, r.URL.Query().Get("prefetch") == "1")
+}
+func playableStreams(pb *model.Playback) *model.Playback {
+	v := *pb
+	v.Streams = nil
+	for _, s := range pb.Streams {
+		u, e := url.Parse(s.URL)
+		if e == nil && allowedCDN(u) && !s.HLS && !s.Dash && pb.AudioURL == "" && s.Size <= maxMediaBytes {
+			v.Streams = append(v.Streams, s)
+		}
+	}
+	return &v
+}
+func qualityName(s model.Stream) string {
+	if s.Definition != "" {
+		return s.Definition
+	}
+	return s.Quality
+}
+func selectPlayback(pb *model.Playback, q string) (model.Stream, error) {
+	p := playableStreams(pb)
+	s, e := p.Select(q)
+	if e != nil {
+		s, e = p.Select("best")
+	}
+	return s, e
+}
+func playbackChoices(pb *model.Playback, q string) (string, []string, bool) {
+	s, _ := selectPlayback(pb, q)
+	names := []string{}
+	seen := map[string]bool{}
+	for _, v := range playableStreams(pb).Streams {
+		n := qualityName(v)
+		if n != "" && !seen[n] {
+			seen[n] = true
+			names = append(names, n)
+		}
+	}
+	sort.Slice(names, func(i, j int) bool {
+		a, _ := strconv.Atoi(strings.TrimSuffix(names[i], "p"))
+		b, _ := strconv.Atoi(strings.TrimSuffix(names[j], "p"))
+		return a > b
+	})
+	return qualityName(s), names, q != "best" && qualityName(s) != q
+}
+
+type preparationJob struct {
+	ctx      context.Context
+	key      string
+	done     chan struct{}
+	cancel   context.CancelFunc
+	bg       bool
+	waiters  int
+	progress preparationProgress
+	result   *inspection
+	err      error
+}
+type cachedMedia struct {
+	owner         *adapter
+	token, path   string
+	used, pin     time.Time
+	record        *packageRecord
+	active        bool
+	background    bool
+	requestKey    string
+	cancel        context.CancelFunc
+	done          chan struct{}
+	streamErr     error
+	leases        map[string]time.Time
+	size          int64
+	ready         chan struct{}
+	resume        func(context.Context) error
+	promoting     bool
+	readers       int
+	evicting      bool
+	grants        map[*adapter]bool
+	wantFull      bool
+	demand        time.Time
+	hits          int
+	recentUntil   time.Time
+	interestUntil time.Time
+}
+type mediaCoordinator struct {
+	sync.Mutex
+	jobs            map[string]*preparationJob
+	gate            chan struct{}
+	files           map[string]*cachedMedia
+	reserved        int64
+	dir             string
+	network         chan struct{}
+	processing      chan struct{}
+	remux           chan struct{}
+	policy          cachePolicy
+	freeSpace       func(string) (int64, error)
+	removePath      func(string) error
+	warming         map[string]*warmSession
+	warmActive      int
+	foregroundUntil time.Time
+	recent          map[*adapter][]string
+	samples         []playbackSample
+	metrics         cacheMetrics
+}
+
+const mediaBudget int64 = 26 << 30
+const preparationReservation int64 = 3 * maxMediaBytes
+
+func (a *adapter) mediaCoordinator() *mediaCoordinator {
+	a.coordinatorOnce.Do(func() {
+		if a.coordinator == nil {
+			a.coordinator = &mediaCoordinator{jobs: map[string]*preparationJob{}, gate: make(chan struct{}, 2), files: map[string]*cachedMedia{}, dir: filepath.Join(".cache", "media"), network: make(chan struct{}, 4), processing: make(chan struct{}, 1), remux: make(chan struct{}, 1)}
+		}
+	})
+	return a.coordinator
+}
+func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) (*inspection, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(requestedQuality(ctx)) > 24 {
+		return nil, errors.New("清晰度无效")
+	}
+	page, e := canonicalPage(input)
+	if e != nil {
+		return nil, e
+	}
+	key := fmt.Sprintf("%s/%s/%d/%s", a.profileID, page, n, requestedQuality(ctx))
+	bg, _ := ctx.Value(backgroundKey{}).(bool)
+	if prefixSeconds(ctx) > 0 {
+		key += "/prefix"
+	}
+	reportPreparation(ctx, "queued")
+	m := a.mediaCoordinator()
+	m.Lock()
+	if !bg {
+		m.foregroundUntil = time.Now().Add(3 * time.Second)
+	}
+	if !bg {
+		for _, entry := range m.files {
+			if entry.active && entry.background && entry.cancel != nil {
+				if entry.requestKey == key {
+					entry.background = false
+					entry.wantFull = true
+					continue
+				}
+				entry.cancel()
+			}
+		}
+		for k, j := range m.jobs {
+			if k == key+"/prefix" {
+				j.bg = false
+				continue
+			}
+			if k != key && j.bg {
+				j.cancel()
+			}
+		}
+	}
+	if cached := a.cachedPlaybackContextLocked(ctx, page, n, requestedQuality(ctx)); cached != nil {
+		if !bg {
+			token := strings.Split(strings.TrimPrefix(cached.MediaURL, "/api/media/"), "/")[0]
+			if entry := m.files[token]; entry != nil {
+				entry.background = false
+			}
+		}
+		m.Unlock()
+		reportPreparation(ctx, "ready")
+		return cached, nil
+	}
+
+	j := m.jobs[key]
+	if j == nil && !bg {
+		j = m.jobs[key+"/prefix"]
+	}
+	if j != nil && j.ctx.Err() != nil {
+		j = nil
+	}
+	if j == nil {
+		if bg && !m.backgroundAllowedLocked() {
+			m.Unlock()
+			return nil, errors.New("后台预热暂缓")
+		}
+
+		worker, cancel := context.WithTimeout(context.Background(), 160*time.Second)
+		worker = context.WithValue(worker, qualityKey{}, requestedQuality(ctx))
+		worker = context.WithValue(worker, backgroundKey{}, bg)
+		worker = context.WithValue(worker, prefixKey{}, prefixSeconds(ctx))
+		reservation := &reservationTicket{}
+		worker = context.WithValue(worker, reservationKey{}, reservation)
+		j = &preparationJob{ctx: worker, key: key, done: make(chan struct{}), cancel: cancel, bg: bg, progress: preparationProgress{Stage: "queued"}}
+		m.jobs[key] = j
+		job := j
+		go func() {
+			start := time.Now()
+			var result *inspection
+			var err error
+			select {
+			case m.gate <- struct{}{}:
+				if worker.Err() != nil {
+					err = worker.Err()
+				} else {
+					m.Lock()
+					result = a.cachedPlaybackContextLocked(worker, page, n, requestedQuality(worker))
+					ok := result != nil || m.admitLocked(preparationReservation, bg)
+					if ok && result == nil {
+						m.reserved += preparationReservation
+						reservation.remaining = preparationReservation
+					}
+					m.Unlock()
+					if !ok {
+						err = errors.New("媒体缓存空间不足，请关闭其他播放页面后重试")
+					} else if result == nil {
+						work := context.WithValue(worker, progressContextKey{}, progressCallback(func(p preparationProgress) { m.Lock(); job.progress = p; m.Unlock() }))
+						if a.prepare != nil {
+							result, err = a.prepare(work, input, n)
+						} else {
+							result, err = a.inspectGuestRaw(work, input, n)
+						}
+						m.Lock()
+						m.reserved -= reservation.remaining
+						reservation.remaining = 0
+						m.Unlock()
+					}
+				}
+				<-m.gate
+			case <-worker.Done():
+				err = worker.Err()
+			}
+			if result != nil {
+				copy := *result
+				copy.PreparationMS = time.Since(start).Milliseconds()
+				result = &copy
+			}
+			m.Lock()
+			job.result, job.err = result, err
+			if m.jobs[key] == job {
+				delete(m.jobs, key)
+			}
+			close(job.done)
+			m.Unlock()
+			cancel()
+		}()
+	} else if !bg {
+		j.bg = false
+	}
+	j.waiters++
+	m.Unlock()
+	defer func() {
+		m.Lock()
+		j.waiters--
+		if j.waiters == 0 {
+			j.cancel()
+		}
+		m.Unlock()
+	}()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	last := preparationProgress{Stage: "queued"}
+	for {
+		m.Lock()
+		p := j.progress
+		m.Unlock()
+		if p != last {
+			reportDownload(ctx, p)
+			last = p
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		case <-j.done:
+			m.Lock()
+			p, r, err := j.progress, j.result, j.err
+			if !bg && r != nil {
+				if entry := m.files[mediaToken(r.MediaURL)]; entry != nil {
+					entry.background = false
+					entry.wantFull = true
+					m.markDemandLocked(entry, a)
+				}
+			}
+			m.Unlock()
+			if p != last {
+				reportDownload(ctx, p)
+			}
+			return r, err
+		}
+	}
+}
+func (a *adapter) registerMedia(token, path string) error {
+	stat, e := os.Stat(path)
+	if e != nil {
+		return e
+	}
+	m := a.mediaCoordinator()
+	m.Lock()
+	defer m.Unlock()
+	a.mediaMu.Lock()
+	if a.mediaFiles == nil {
+		a.mediaFiles = map[string]string{}
+	}
+	a.mediaFiles[token] = path
+	a.mediaMu.Unlock()
+	m.files[token] = &cachedMedia{owner: a, token: token, path: path, size: stat.Size(), used: time.Now(), pin: time.Now().Add(90 * time.Second)}
+	return nil
+}
+func (a *adapter) serveLease(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]string{"error": "只支持 POST"})
+		return
+	}
+	lease := r.URL.Query().Get("lease")
+	if !profilePattern.MatchString(lease) {
+		writeJSON(w, 400, map[string]string{"error": "播放器租约标识无效"})
+		return
+	}
+	token := strings.Split(strings.TrimPrefix(r.URL.Query().Get("media"), "/api/media/"), "/")[0]
+	m := a.mediaCoordinator()
+	m.Lock()
+	defer m.Unlock()
+	e := m.files[token]
+	if e == nil || !e.authorized(a) || e.evicting {
+		writeJSON(w, 404, map[string]string{"error": "缓存不存在"})
+		return
+	}
+	if e.leases == nil {
+		e.leases = map[string]time.Time{}
+	}
+	if r.URL.Query().Get("release") == "1" {
+		delete(e.leases, a.profileID+"/"+lease)
+		if len(e.leases) == 0 && !e.demand.IsZero() {
+			e.recentUntil = time.Now().Add(2 * time.Hour)
+		}
+		if len(e.leases) == 0 && e.active && e.background && e.cancel != nil {
+			e.cancel()
+		}
+	} else {
+		e.leases[a.profileID+"/"+lease] = time.Now().Add(90 * time.Second)
+		if r.URL.Query().Get("buffering") == "1" {
+			m.foregroundUntil = time.Now().Add(10 * time.Second)
+			for _, other := range m.files {
+				if other != e && other.active && other.background && other.cancel != nil {
+					other.cancel()
+				}
+			}
+		}
+	}
+	m.persistEntryLocked(e)
+	m.cleanLocked(0)
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// Old process tokens are unusable after restart; only remove media files in our dedicated directory.
+func (a *adapter) cleanOrphanMedia() { a.restorePackages() }
+
+// Maintenance also runs when the browser is closed and no API requests arrive.
+func (a *adapter) startCacheMaintenance() {
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			m := a.mediaCoordinator()
+			m.Lock()
+			m.cleanLocked(0)
+			m.Unlock()
+		}
+	}()
+}
+
+// Caller holds the coordinator mutex, matching eviction's coordinator -> adapter lock order.
+func (a *adapter) cachedPlaybackLocked(page string, n int, q string) *inspection {
+	return a.cachedPlaybackContextLocked(context.Background(), page, n, q)
+}
+func (a *adapter) cachedPlaybackContextLocked(ctx context.Context, page string, n int, q string) *inspection {
+	u, _ := url.Parse(page)
+	match := pagePath.FindStringSubmatch(u.Path)
+	if len(match) < 2 {
+		return nil
+	}
+	a.mediaMu.Lock()
+	r := a.guestResults[fmt.Sprintf("%s/%d/%s", match[1], n, q)]
+	if r == nil {
+		a.mediaMu.Unlock()
+		return nil
+	}
+	token := strings.Split(strings.TrimPrefix(r.MediaURL, "/api/media/"), "/")[0]
+	path := a.mediaFiles[token]
+	a.mediaMu.Unlock()
+	if path == "" {
+		return nil
+	}
+	if e := a.coordinator.files[token]; e != nil {
+		if e.record != nil && !e.record.Complete && !e.active && e.record.PrefixSeconds > 0 && prefixSeconds(ctx) == 0 && e.resume != nil && e.streamErr == nil {
+			e.pin = time.Now().Add(90 * time.Second)
+			if !e.promoting {
+				need := max(int64(0), preparationReservation-e.size)
+				bg, _ := ctx.Value(backgroundKey{}).(bool)
+				if bg && !a.coordinator.backgroundAllowedLocked() {
+					return nil
+				}
+				if !a.coordinator.admitLocked(need, bg) {
+					return nil
+				}
+				a.coordinator.reserved += need
+				e.promoting = true
+				ticket := &reservationTicket{remaining: need}
+				resume := e.resume
+				go func() {
+					work, cancel := context.WithTimeout(context.Background(), 160*time.Second)
+					defer cancel()
+					work = context.WithValue(work, backgroundKey{}, bg)
+					work = context.WithValue(work, reservationKey{}, ticket)
+					err := resume(work)
+					m := a.coordinator
+					m.Lock()
+					m.reserved -= ticket.remaining
+					ticket.remaining = 0
+					e.promoting = false
+					if err != nil {
+						e.streamErr = err
+					}
+					m.Unlock()
+				}()
+			}
+		}
+		if e.streamErr != nil || e.evicting || e.record != nil && !e.record.Complete && (prefixSeconds(ctx) == 0 && !e.promoting && (!e.active || !e.wantFull)) {
+			return nil
+		}
+		bg, _ := ctx.Value(backgroundKey{}).(bool)
+		if !bg {
+			a.coordinator.markDemandLocked(e, a)
+		}
+		if until := time.Now().Add(90 * time.Second); until.After(e.pin) {
+			e.pin = until
+		}
+	}
+	copy := *r
+	copy.CacheHit = true
+	copy.PreparationMS = 0
+	return &copy
+}
+
+func (a *adapter) stopMediaWork() {
+	m := a.mediaCoordinator()
+	m.Lock()
+	var done []<-chan struct{}
+	for _, j := range m.jobs {
+		j.cancel()
+		done = append(done, j.done)
+	}
+	for _, e := range m.files {
+		if e.active && e.cancel != nil {
+			e.cancel()
+			done = append(done, e.done)
+		}
+	}
+	m.Unlock()
+	timer := time.NewTimer(4 * time.Second)
+	defer timer.Stop()
+	for _, ch := range done {
+		select {
+		case <-ch:
+		case <-timer.C:
+			return
+		}
+	}
+}

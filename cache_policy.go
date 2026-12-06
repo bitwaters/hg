@@ -1,0 +1,372 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const GiB int64 = 1 << 30
+const pipelineVersion = "hls-v2"
+
+type prefixKey struct{}
+type reservationKey struct{}
+type reservationTicket struct{ remaining int64 }
+
+func prefixSeconds(ctx context.Context) int { n, _ := ctx.Value(prefixKey{}).(int); return n }
+
+type cachePolicy struct {
+	Hard, High, Low, Full, Prefix, Input, Temp int64
+	PrefixCount                                int
+}
+
+func (m *mediaCoordinator) limits() cachePolicy {
+	if m.policy.Hard > 0 {
+		return m.policy
+	}
+	return cachePolicy{26 * GiB, 24 * GiB, 21 * GiB, 18 * GiB, 3 * GiB, 3 * GiB, 2 * GiB, 1000}
+}
+
+type cacheMetrics struct {
+	Evictions, DeletionErrors, Hits, SharedHits, PrefixReady, Promotions, ProductionErrors  int64
+	PrefixConsumed, PrefixExpired, PrefixWasteBytes, InputDownloadedBytes, InputReusedBytes int64
+}
+
+func diskAvailable(path string) (int64, error) {
+	var s syscall.Statfs_t
+	err := syscall.Statfs(path, &s)
+	if os.IsNotExist(err) {
+		return math.MaxInt64, nil
+	}
+	return int64(s.Bavail) * int64(s.Bsize), err
+}
+func (m *mediaCoordinator) freeLocked() int64 {
+	f := m.freeSpace
+	if f == nil {
+		f = diskAvailable
+	}
+	n, e := f(m.dir)
+	if e != nil {
+		return 0
+	}
+	return n
+}
+func (e *cachedMedia) authorized(a *adapter) bool { return e.owner == a || e.grants[a] }
+func (e *cachedMedia) protected(now time.Time) bool {
+	for id, t := range e.leases {
+		if !t.After(now) {
+			if !e.demand.IsZero() {
+				e.recentUntil = now.Add(2 * time.Hour)
+			}
+			delete(e.leases, id)
+		}
+	}
+	return e.active || e.readers > 0 || len(e.leases) > 0 || now.Before(e.pin)
+}
+func (e *cachedMedia) ttl() time.Duration {
+	if e.record == nil {
+		return 24 * time.Hour
+	}
+	if e.record.Complete {
+		if e.hits >= 3 {
+			return 72 * time.Hour
+		}
+		return 24 * time.Hour
+	}
+	if e.record.PrefixSeconds > 0 {
+		if e.hits >= 3 {
+			return 6 * time.Hour
+		}
+		return 30 * time.Minute
+	}
+	return time.Hour
+}
+func (e *cachedMedia) lastDemand() time.Time {
+	if !e.demand.IsZero() {
+		return e.demand
+	}
+	return e.used
+}
+func (m *mediaCoordinator) markDemandLocked(e *cachedMedia, a *adapter) {
+	if m.recent == nil {
+		m.recent = map[*adapter][]string{}
+	}
+	previous := m.recent[a]
+	list := []string{e.token}
+	for _, t := range previous {
+		if t != e.token {
+			list = append(list, t)
+		}
+	}
+	if len(list) > 3 {
+		list = list[:3]
+	}
+	m.recent[a] = list
+	for _, token := range previous {
+		kept := false
+		for _, tokens := range m.recent {
+			for _, t := range tokens {
+				if t == token {
+					kept = true
+				}
+			}
+		}
+		if !kept {
+			if old := m.files[token]; old != nil {
+				old.recentUntil = time.Time{}
+				m.persistEntryLocked(old)
+			}
+		}
+	}
+
+	now := time.Now()
+	if e.demand.IsZero() && e.record != nil && e.record.PrefixSeconds > 0 {
+		m.metrics.PrefixConsumed++
+	}
+	if e.demand.IsZero() || now.Sub(e.demand) > time.Minute {
+		e.hits++
+	}
+	e.demand = now
+	e.recentUntil = now.Add(2 * time.Hour)
+	m.metrics.Hits++
+	m.persistEntryLocked(e)
+}
+func (m *mediaCoordinator) persistEntryLocked(e *cachedMedia) {
+	if e.record != nil {
+		e.record.Used = e.used
+		e.record.Demand = e.demand
+		e.record.Hits = e.hits
+		e.record.RecentUntil = e.recentUntil
+		_ = writePackage(e.path, *e.record)
+	}
+}
+
+// The coordinator lock closes the admission/eviction race. Active workers and readers
+// are never removed. Failed deletion leaves the index and its full charge intact.
+func (m *mediaCoordinator) removeLocked(e *cachedMedia) bool {
+	if e.protected(time.Now()) {
+		return false
+	}
+	e.evicting = true
+	remove := m.removePath
+	if remove == nil {
+		remove = os.RemoveAll
+	}
+	if e.path != "" {
+		if err := remove(e.path); err != nil {
+			e.evicting = false
+			m.metrics.DeletionErrors++
+			return false
+		}
+	}
+	if e.record != nil && e.record.PrefixSeconds > 0 && e.demand.IsZero() {
+		m.metrics.PrefixExpired++
+		m.metrics.PrefixWasteBytes += e.size
+	}
+	delete(m.files, e.token)
+	m.metrics.Evictions++
+	owners := map[*adapter]bool{}
+	if e.owner != nil {
+		owners[e.owner] = true
+	}
+	for a := range e.grants {
+		owners[a] = true
+	}
+	for a := range owners {
+		a.mediaMu.Lock()
+		delete(a.mediaFiles, e.token)
+		for k, v := range a.guestResults {
+			if strings.Contains(v.MediaURL, "/"+e.token+"/") || strings.HasSuffix(v.MediaURL, "/"+e.token) {
+				delete(a.guestResults, k)
+			}
+		}
+		a.mediaMu.Unlock()
+	}
+	return true
+}
+func (m *mediaCoordinator) usageLocked() int64 {
+	n := m.reserved
+	for _, e := range m.files {
+		n += e.size
+	}
+	return n
+}
+func (m *mediaCoordinator) cleanLocked(need int64) bool {
+	now := time.Now()
+	p := m.limits()
+	list := []*cachedMedia{}
+	for _, e := range m.files {
+		if !e.active && e.readers == 0 && e.record != nil && e.record.Complete {
+			if _, err := os.Stat(filepath.Join(e.path, "input")); err == nil {
+				removeInput(e.path)
+				e.size = packageSize(e.path)
+			}
+		}
+		protected := e.protected(now)
+		if e.active && now.After(e.pin) && len(e.leases) == 0 && e.background && e.cancel != nil {
+			e.cancel()
+		}
+		if protected {
+			continue
+		}
+		if now.Sub(e.lastDemand()) > e.ttl() && (e.record == nil || e.record.PrefixSeconds == 0 || !now.Before(e.interestUntil)) {
+			if m.removeLocked(e) {
+				continue
+			}
+		}
+		list = append(list, e)
+	}
+	// Retained input and staging directories are charged to the same physical total.
+	// Full/prefix soft targets guide eviction; they are not rigid partitions.
+	var full, prefix, input int64
+	count := 0
+	for _, e := range m.files {
+		if e.record != nil && e.record.Complete {
+			full += e.size
+		} else if e.record != nil && e.record.PrefixSeconds > 0 {
+			prefix += e.size
+			count++
+		} else {
+			input += e.size
+		}
+	}
+	usage := m.usageLocked()
+	free := m.freeLocked()
+	target := p.Hard
+	pressure := usage+need >= p.High || free < 5*GiB
+	if pressure {
+		target = p.Low
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		rank := func(e *cachedMedia) int {
+			if e.record == nil || !e.record.Complete && e.record.PrefixSeconds == 0 {
+				return 0
+			}
+			if e.record.PrefixSeconds > 0 && e.demand.IsZero() {
+				return 1
+			}
+			if now.Before(e.recentUntil) {
+				return 4
+			}
+			if e.hits >= 3 {
+				return 3
+			}
+			return 2
+		}
+		ri, rj := rank(list[i]), rank(list[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return list[i].lastDemand().Before(list[j].lastDemand())
+	})
+	for _, e := range list {
+		classOver := e.record != nil && (e.record.Complete && full > p.Full || e.record.PrefixSeconds > 0 && (prefix > p.Prefix || count > p.PrefixCount) || !e.record.Complete && e.record.PrefixSeconds == 0 && input > p.Input)
+		if usage+need <= target && free >= 5*GiB && !classOver {
+			continue
+		}
+		if m.removeLocked(e) {
+			usage -= e.size
+			free = m.freeLocked()
+			if e.record != nil && e.record.Complete {
+				full -= e.size
+			} else if e.record != nil && e.record.PrefixSeconds > 0 {
+				prefix -= e.size
+				count--
+			} else {
+				input -= e.size
+			}
+		}
+	}
+	return usage+need <= p.Hard
+}
+func (m *mediaCoordinator) backgroundAllowedLocked() bool {
+	if time.Now().Before(m.foregroundUntil) || m.freeLocked() < 5*GiB {
+		return false
+	}
+	active := 0
+	for _, e := range m.files {
+		if e.active && e.background {
+			active++
+		}
+	}
+	for _, j := range m.jobs {
+		if j.bg {
+			active++
+		}
+	}
+	return active < 2
+}
+func (m *mediaCoordinator) admitLocked(need int64, bg bool) bool {
+	if !m.cleanLocked(need) {
+		return false
+	}
+	working := m.reserved
+	for _, entry := range m.files {
+		if entry.active {
+			working += entry.size
+		}
+	}
+	if working+need > m.limits().Temp {
+		return false
+	}
+	free := m.freeLocked()
+	if bg {
+		return free-need >= 5*GiB
+	}
+	return free-need >= 3*GiB
+}
+func (m *mediaCoordinator) transferReservationLocked(ctx context.Context) {
+	if r, _ := ctx.Value(reservationKey{}).(*reservationTicket); r != nil && r.remaining > 0 {
+		m.reserved -= r.remaining
+		r.remaining = 0
+	}
+}
+func (a *adapter) serveCacheStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "GET" {
+		w.WriteHeader(405)
+		return
+	}
+	m := a.mediaCoordinator()
+	m.Lock()
+	defer m.Unlock()
+	p := m.limits()
+	classes := map[string]int64{"complete": 0, "prefix": 0, "input": 0, "active": 0}
+	for _, e := range m.files {
+		k := "input"
+		if e.active {
+			k = "active"
+		} else if e.record != nil && e.record.Complete {
+			k = "complete"
+		} else if e.record != nil && e.record.PrefixSeconds > 0 {
+			k = "prefix"
+		}
+		classes[k] += e.size
+	}
+	writeJSON(w, 200, map[string]any{"budget": p, "chargedBytes": m.usageLocked(), "reservationBytes": m.reserved, "freeDiskBytes": m.freeLocked(), "items": len(m.files), "classes": classes, "metrics": m.metrics, "firstFrameLatency": m.latencyLocked(), "backgroundBandwidthLimit": 0, "networkConcurrency": 4, "backgroundConcurrency": 2, "transcodeConcurrency": 1, "remuxConcurrency": 1})
+}
+func canonicalMediaKey(video, episode, q, codec string) string {
+	if video == "" {
+		video = episode
+	}
+	return fmt.Sprintf("%s/%s/%s/%s", video, q, strings.ToLower(codec), pipelineVersion)
+}
+func (m *mediaCoordinator) grantLocked(e *cachedMedia, a *adapter) {
+	if e.grants == nil {
+		e.grants = map[*adapter]bool{}
+	}
+	e.grants[a] = true
+	a.mediaMu.Lock()
+	if a.mediaFiles == nil {
+		a.mediaFiles = map[string]string{}
+	}
+	a.mediaFiles[e.token] = e.path
+	a.mediaMu.Unlock()
+}
+func removeInput(dir string) { _ = os.RemoveAll(filepath.Join(dir, "input")) }

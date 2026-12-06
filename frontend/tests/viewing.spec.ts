@@ -1,0 +1,232 @@
+import { test, expect } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
+
+// Explicit test fixtures exercise UI state only. Production never imports these fixtures.
+const drama = { id: '7710503618658454553', title: '回归测试短剧', description: '这是一条自动化回归测试资料。', cover: '', episodeCount: 3 };
+const detail = { ...drama, status: 'finished', episodes: [1, 2, 3].map(n => ({ number: n, id: `771050556482809346${n}`, state: n === 3 ? 'unavailable' : 'listed' })) };
+test.beforeEach(async ({ page }) => {
+  await page.route('**/api/prewarm',route=>route.fulfill({status:202,json:{accepted:0}}));
+  await page.route('**/api/playback-metrics',route=>route.fulfill({status:204}));
+  await page.route('**/api/profile',route=>route.fulfill({json:{independent:true}}));
+  await page.route('**/api/official-home*',route=>route.fulfill({json:{sections:[]}}));
+  await page.route('**/api/related*', route=>route.fulfill({json:{seasons:[],similar:[],recommended:[],notice:'TEST FIXTURE'}}));
+  await page.route('**/api/media-lease*',route=>route.fulfill({json:{ok:true}}));
+  await page.route('**/api/catalog*', route => route.fulfill({ json: { items: [drama], hasMore: false, source: 'TEST FIXTURE' } }));
+  await page.route('**/api/series*', route => route.fulfill({ json: detail }));
+});
+test('details keep foreground playback separate, favorites persist, and mobile fits', async ({ page }) => {
+  let playbackCalls = 0;
+  await page.route('**/api/inspect*', route => { playbackCalls++; return route.fulfill({ json: {} }); });
+  await page.goto('/');
+  await page.getByRole('button', { name: '查看《回归测试短剧》详情' }).click();
+  const dialog = page.getByRole('dialog'); await expect(dialog.getByRole('heading', { name: drama.title })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: '播放第 3 集' })).toBeDisabled();
+  expect(playbackCalls).toBe(0);
+  await dialog.getByRole('button', { name: '加入我的片单' }).click();
+  await page.getByRole('button', { name: '关闭详情' }).click();
+  await page.getByRole('button', { name: '我的片单', exact: true }).click();
+  await expect(page.getByRole('button', { name: '查看《回归测试短剧》详情' })).toBeVisible();
+  await page.reload();
+  await page.getByRole('button', { name: '我的片单', exact: true }).click();
+  await expect(page.getByRole('button', { name: '查看《回归测试短剧》详情' })).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+test('ArtPlayer mounts one correct episode and progress restores after reopening', async ({ page }) => {
+  const clip = await readFile('/tmp/hongguo-ui-test.mp4');
+  const requests: string[] = [];
+  await page.route('**/api/inspect*', async route => {
+    const n = new URL(route.request().url()).searchParams.get('episode')!; requests.push(n);
+    if (n === '1') await new Promise(resolve => setTimeout(resolve, 500));
+    try { await route.fulfill({ json: { state: 'media_ready', mediaUrl: `/api/media/test-${n}`, notes: [] } }); } catch { /* A switched-away request is intentionally aborted. */ }
+  });
+  await page.route('**/api/media/test-*', route => {
+    const range = route.request().headers().range?.match(/bytes=(\d+)-(\d*)/);
+    const start = range ? Number(range[1]) : 0, end = range?.[2] ? Math.min(Number(range[2]), clip.length - 1) : clip.length - 1;
+    return route.fulfill({ status: range ? 206 : 200, body: clip.subarray(start, end + 1), contentType: 'video/mp4', headers: { 'Accept-Ranges': 'bytes', 'Content-Length': String(end - start + 1), ...(range ? { 'Content-Range': `bytes ${start}-${end}/${clip.length}` } : {}) } });
+  });
+  await page.goto('/');
+  await page.getByRole('button', { name: '立即播放', exact: true }).first().click();
+  const watch = page.getByRole('dialog', { name: `正在观看《${drama.title}》` });
+  await watch.getByRole('button', { name: '播放第 2 集', exact: true }).click();
+  const video = watch.locator('video');
+  await expect(video).toHaveCount(1);
+  await expect(video).toHaveAttribute('src', '/api/media/test-2');
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.readyState)).toBeGreaterThanOrEqual(2);
+  await video.evaluate((v: HTMLVideoElement) => { v.pause(); v.currentTime = 10; v.dispatchEvent(new Event('timeupdate')); });
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThanOrEqual(9);
+  await watch.getByRole('button', { name: '返回片库' }).click();
+  const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('hongguo.library.v1') || '{}'));
+  expect(saved.history[0].episode).toBe(2); expect(saved.history[0].seconds).toBeGreaterThanOrEqual(9);
+  expect(saved.history[0].drama.mediaUrl).toBeUndefined();
+  await page.getByRole('button', { name: `继续观看《${drama.title}》第 2 集` }).click();
+  await expect(page.locator('.watch-view video')).toHaveAttribute('src', '/api/media/test-2');
+  await expect.poll(() => page.locator('.watch-view video').evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThanOrEqual(9);
+  expect(requests).toContain('2');
+});
+test('upstream failure is visible and can be retried without fake content', async ({ page }) => {
+  let attempt = 0;
+  await page.route('**/api/catalog*', route => ++attempt === 1 ? route.fulfill({ status: 502, json: { error: '上游暂时不可用' } }) : route.fulfill({ json: { items: [drama], hasMore: false, source: 'TEST FIXTURE' } }));
+  await page.goto('/');
+  await expect(page.getByRole('alert')).toContainText('上游暂时不可用');
+  await page.getByRole('button', { name: '重新尝试' }).click();
+  await expect(page.getByRole('heading', { name: drama.title, exact: true })).toBeVisible();
+});
+
+test('first-screen posters, carousel controls and full two-line titles', async ({ page }) => {
+  const longTitle = '这是一部用于检查两行标题显示与完整标题提示的自动化测试短剧';
+  const items = Array.from({ length: 12 }, (_, i) => ({ ...drama, id: String(7710503618658454553n + BigInt(i)), title: i === 0 ? longTitle : `测试片单 ${i + 1}` }));
+  await page.route('**/api/catalog*', route => route.fulfill({ json: { items, hasMore: false, source: 'TEST FIXTURE' } }));
+  await page.setViewportSize({ width: 1366, height: 768 }); await page.goto('/');
+  const row = page.getByRole('region', { name: '推荐短剧', exact: true });
+  await expect(row.locator('.drama-card')).toHaveCount(12);
+  const poster = row.locator('.poster-wrap').first();
+  expect((await poster.boundingBox())!.y).toBeLessThan(650);
+  const name = row.locator('.poster-title').first();
+  await expect(name).toHaveAttribute('title', longTitle);
+  expect(await name.evaluate(e => getComputedStyle(e).webkitLineClamp)).toBe('2');
+  await expect(row.locator('.card-caption').first()).toHaveText('共 3 集');
+  await row.getByRole('button', { name: '向右浏览推荐短剧' }).click();
+  await expect.poll(() => row.locator('.poster-row').evaluate(e => e.scrollLeft)).toBeGreaterThan(100);
+  await row.getByRole('button', { name: '向左浏览推荐短剧' }).click();
+  await expect.poll(() => row.locator('.poster-row').evaluate(e => e.scrollLeft)).toBeLessThan(5);
+  await page.setViewportSize({ width: 390, height: 844 }); await page.evaluate(() => scrollTo(0, 0));
+  expect((await poster.boundingBox())!.y).toBeLessThan(700);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test('preparation displays streamed stages, real download percentage and cancellation', async ({ page }) => {
+  await page.addInitScript(() => {
+    const original = window.fetch;
+    window.fetch = async (...args: Parameters<typeof fetch>) => {
+      if (!String(args[0]).includes('/api/inspect')) return original(...args);
+      const timers: number[] = [];
+      const encoder = new TextEncoder();
+      const body = new ReadableStream({
+        start(controller) {
+          const emit = (progress: object) => controller.enqueue(encoder.encode(JSON.stringify({ type: 'progress', progress }) + '\n'));
+          emit({ stage: 'resolving' });
+          timers.push(setTimeout(() => emit({ stage: 'downloading', downloadedBytes: 2097152, totalBytes: 4194304 }), 100));
+          timers.push(setTimeout(() => emit({ stage: 'processing' }), 2400));
+        },
+        cancel() { timers.forEach(clearTimeout); document.documentElement.dataset.streamCancelled = 'true'; },
+      });
+      return new Response(body, { headers: { 'content-type': 'application/x-ndjson' } });
+    };
+  });
+  await page.goto('/'); await page.getByRole('button', { name: '立即播放', exact: true }).first().click();
+  await expect(page.getByRole('heading', { name: '正在下载这一集' })).toBeVisible();
+  await expect(page.getByRole('progressbar', { name: '视频下载进度' })).toHaveAttribute('value', '50');
+  await expect(page.locator('.preparation-time')).toHaveText(/已等待 [1-9]\d* 秒/);
+  await expect(page.getByRole('heading', { name: '正在为浏览器处理视频' })).toBeVisible();
+  await expect(page.getByRole('progressbar')).toHaveCount(0);
+  await page.getByRole('button', { name: '返回片库' }).click();
+  await expect.poll(() => page.locator('html').getAttribute('data-stream-cancelled')).toBe('true');
+  await expect(page.locator('.watch-view')).toHaveCount(0);
+});
+
+test('search separates matching titles from related dramas and seasons open without preparing',async({page})=>{
+ const next={...drama,id:'7706857110667004952',title:'回归测试短剧第二季',seasonIndex:2};
+ await page.route('**/api/catalog*',route=>route.fulfill({json:{items:[{...drama,match:'exact'},{...next,match:'title'},{...drama,id:'7710503618658454554',title:'其他相关故事',match:'related'}],hasMore:false,source:'TEST FIXTURE'}}));
+ await page.route('**/api/related*',route=>route.fulfill({json:{seasons:[{...drama,seasonIndex:1,status:'finished',confirmed:true},{...next,status:'ongoing',confirmed:true}],similar:[],recommended:[],notice:'TEST FIXTURE'}}));
+ let prepares=0;await page.route('**/api/inspect*',route=>{prepares++;return route.fulfill({json:{}})});
+ await page.goto('/');const search=page.getByRole('textbox',{name:'搜索短剧或粘贴官方链接'});await search.fill('回归测试短剧');await search.press('Enter');
+ await expect(page.getByRole('heading',{name:'标题匹配',exact:true})).toBeVisible();await expect(page.getByRole('heading',{name:'相关短剧 · 非准确匹配'})).toBeVisible();
+ await page.getByRole('button',{name:'查看《回归测试短剧》详情',exact:true}).click();
+ await page.getByRole('button',{name:'第 2 季 已确认系列关系',exact:false}).click();
+ expect(prepares).toBe(0);
+});
+
+test('infinite feed keeps sessions, stops duplicate-only pages and bounds rendered posters',async({page})=>{
+ let calls=0;let sessionSeen=false;
+ const items=Array.from({length:300},(_,i)=>({...drama,id:String(7710503618658454553n+BigInt(i)),title:`长片库 ${i}`}));
+ await page.route('**/api/catalog*',route=>{calls++;const u=new URL(route.request().url());if(u.searchParams.get('cursor'))sessionSeen=u.searchParams.get('session')==='test-session';return route.fulfill({json:{items,cursor:`cursor-${calls}`,session:'test-session',hasMore:true,source:'TEST FIXTURE'}})});
+ await page.goto('/');await page.getByRole('button',{name:'短剧片库',exact:true}).click();await expect(page.locator('.virtual-grid')).toBeVisible();
+ expect(await page.locator('.drama-card').count()).toBeLessThan(100);
+ for(let i=0;i<4;i++){await page.evaluate(()=>scrollTo(0,document.body.scrollHeight));await page.waitForTimeout(400)}
+ await expect.poll(()=>sessionSeen).toBe(true);const stopped=calls;await page.waitForTimeout(800);expect(calls).toBe(stopped);
+ expect(await page.locator('.drama-card').count()).toBeLessThan(100);
+});
+
+test('quality switch resumes and only next episode is prefetched after playback',async({page})=>{
+ const clip=await readFile('/tmp/hongguo-ui-test.mp4');const calls:{episode:string|null;quality:string|null;prefetch:boolean}[]=[];
+ await page.route('**/api/inspect*',route=>{const u=new URL(route.request().url());calls.push({episode:u.searchParams.get('episode'),quality:u.searchParams.get('quality'),prefetch:u.searchParams.get('prefetch')==='1'});return route.fulfill({json:{state:'media_ready',mediaUrl:`/api/media/test-${u.searchParams.get('episode')}-${u.searchParams.get('quality')}`,quality:u.searchParams.get('quality'),qualities:['540p','720p'],preparationMs:1000,notes:[]}})});
+ await page.route('**/api/media/test-*',route=>route.fulfill({body:clip,contentType:'video/mp4',headers:{'Accept-Ranges':'bytes'}}));
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();
+ const video=page.locator('video');await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.readyState)).toBeGreaterThanOrEqual(2);
+ await video.evaluate((v:HTMLVideoElement)=>{v.pause();v.currentTime=8;v.dispatchEvent(new Event('timeupdate'))});
+ await video.evaluate((v:HTMLVideoElement)=>{(window as any).__qualityVideo=v;v.volume=.35});
+ await page.locator('.art-control-fullscreenWeb').click();
+ await expect(page.locator('.art-video-player')).toHaveClass(/art-fullscreen-web/);
+ await page.locator('.art-control-definition').click();await page.locator('.art-control-definition').getByText('720P',{exact:true}).click();
+ await expect(video).toHaveAttribute('src','/api/media/test-1-720p');await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThanOrEqual(7);
+ expect(await video.evaluate(v=>v===(window as any).__qualityVideo)).toBe(true);
+ await expect(page.locator('.art-video-player')).toHaveClass(/art-fullscreen-web/);
+ await page.locator('.art-control-fullscreenWeb').click();
+ expect(await video.evaluate((v:HTMLVideoElement)=>v.paused)).toBe(true);
+ expect(await video.evaluate((v:HTMLVideoElement)=>v.volume)).toBeCloseTo(.35);
+ expect(calls.filter(c=>c.prefetch)).toHaveLength(0);
+ await video.evaluate((v:HTMLVideoElement)=>{v.currentTime=13;void v.play()});
+ await expect.poll(()=>calls.filter(c=>c.prefetch).length,{timeout:14000}).toBe(2);
+ expect(calls.find(c=>c.prefetch)).toEqual({episode:'2',quality:'720p',prefetch:true});
+ await expect(page.getByText('下一集已就绪',{exact:false})).toBeVisible();
+ await page.getByRole('button',{name:'返回片库'}).click();
+ const data=await page.evaluate(()=>JSON.parse(localStorage.getItem('hongguo.library.v1')||'{}'));expect(data.quality).toBe('720p');
+});
+
+
+test('type and genre filters compose and season navigation is at the top',async({page})=>{
+ const requested:string[]=[];
+ await page.route('**/api/catalog*',route=>{requested.push(route.request().url());return route.fulfill({json:{items:[{...drama,contentType:'comic'}],hasMore:false,source:'TEST FIXTURE'}})});
+ await page.route('**/api/related*',route=>route.fulfill({json:{seasonsComplete:true,seasons:[{...drama,seasonIndex:1,confirmed:true,status:'finished'},{...drama,id:'7710503618658454554',seasonIndex:2,confirmed:true,status:'coming_soon'}],similar:[],recommended:[],notice:'TEST FIXTURE'}}));
+ await page.goto('/');await page.getByRole('button',{name:'短剧片库',exact:true}).click();await page.getByRole('button',{name:'漫剧',exact:true}).click();await page.getByRole('button',{name:'玄幻奇幻',exact:true}).click();
+ await expect.poll(()=>requested.some(url=>{const u=new URL(url);return u.searchParams.get('type')==='comic'&&u.searchParams.get('category')==='fantasy'})).toBe(true);
+ await page.getByRole('button',{name:'查看《回归测试短剧》详情',exact:true}).click();await expect(page.locator('.season-summary')).toContainText('共 2 季');await expect(page.locator('.season-top')).toContainText('即将上线');
+ const season=await page.locator('.season-top').boundingBox(),episodes=await page.locator('.detail-body .episode-heading').boundingBox();expect(season!.y).toBeLessThan(episodes!.y);
+});
+
+test('switching episode pauses old media while next episode prepares',async({page})=>{
+ const clip=await readFile('/tmp/hongguo-ui-test.mp4');let pending=false;let release=()=>{};const nextReady=new Promise<void>(resolve=>{release=resolve});
+ await page.route('**/api/inspect*',async route=>{const n=new URL(route.request().url()).searchParams.get('episode');if(n==='2'){pending=true;await nextReady}await route.fulfill({json:{state:'media_ready',mediaUrl:`/api/media/pause-${n}`,qualities:['540p'],quality:'540p'}})});
+ await page.route('**/api/media/pause-*',route=>route.fulfill({body:clip,contentType:'video/mp4'}));
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();const video=page.locator('video');await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
+ await page.getByRole('button',{name:'播放第 2 集',exact:true}).click();await expect.poll(()=>pending).toBe(true);expect(await video.evaluate((v:HTMLVideoElement)=>v.paused)).toBe(true);await expect(video).toHaveAttribute('src','/api/media/pause-1');release();await expect(video).toHaveAttribute('src','/api/media/pause-2');
+});
+
+test('media failure retry is clickable and reloads the same cached URL',async({page})=>{
+ const clip=await readFile('/tmp/hongguo-ui-test.mp4');let fixed=false,mediaCalls=0,inspections=0;
+ await page.route('**/api/inspect*',route=>{inspections++;return route.fulfill({json:{state:'media_ready',mediaUrl:'/api/media/retry-same',qualities:['540p'],quality:'540p'}})});
+ await page.route('**/api/media/retry-same',route=>{mediaCalls++;return fixed?route.fulfill({body:clip,contentType:'video/mp4'}):route.fulfill({status:404,body:'temporary failure'})});
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();const retry=page.getByRole('button',{name:'重新尝试',exact:true});await expect(retry).toBeVisible();const before=mediaCalls;fixed=true;await retry.click();await expect.poll(()=>inspections).toBe(2);await expect.poll(()=>mediaCalls).toBeGreaterThan(before);await expect.poll(()=>page.locator('video').evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
+});
+
+test('manual viewing can preload early while automatic next episode is disabled',async({page})=>{
+ const clip=await readFile('/tmp/hongguo-ui-test.mp4');let prefetched=0;
+ await page.addInitScript(()=>localStorage.setItem('hongguo.library.v1',JSON.stringify({favorites:[],history:[],speed:2,autoplay:false,preload:true})));
+ await page.route('**/api/inspect*',route=>{const u=new URL(route.request().url());if(u.searchParams.get('prefetch')==='1')prefetched++;return route.fulfill({json:{state:'media_ready',mediaUrl:`/api/media/early-${u.searchParams.get('episode')}`,qualities:['540p'],quality:'540p',preparationMs:1000}})});
+ await page.route('**/api/media/early-*',route=>route.fulfill({body:clip,contentType:'video/mp4'}));
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>page.locator('.watch-view video').evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
+ await expect(page.getByRole('checkbox',{name:'自动播放下一集'})).not.toBeChecked();await expect.poll(()=>prefetched,{timeout:12000}).toBe(1);
+ await page.getByRole('checkbox',{name:'提前准备下一集'}).uncheck();await expect(page.getByRole('checkbox',{name:'自动播放下一集'})).not.toBeChecked();
+});
+
+test('HLS plays before the final playlist and follows later segments',async({page})=>{
+ let complete=false,partialRequests=0;const token='a'.repeat(40),base=`/api/media/${token}/`;const manifest=await readFile('/tmp/hongguo-hls-fixture/index.m3u8','utf8');
+ const lines=manifest.split('\n');let segments=0;const partial:string[]=[];for(const line of lines){if(line.startsWith('#EXTINF:')&&segments>=2)break;if(line.endsWith('.m4s'))segments++;partial.push(line)}
+ await page.route('**/api/inspect*',route=>route.fulfill({json:{state:'media_ready',mediaUrl:base+'index.m3u8',mediaType:'hls',durationSeconds:24,quality:'540p',qualities:['540p']}}));
+ await page.route(`**${base}*`,async route=>{const name=new URL(route.request().url()).pathname.split('/').pop()!;if(name==='index.m3u8'){if(!complete)partialRequests++;return route.fulfill({body:complete?manifest:partial.join('\n')+'\n',contentType:'application/vnd.apple.mpegurl'})};return route.fulfill({body:await readFile('/tmp/hongguo-hls-fixture/'+name),contentType:'video/mp4'})});
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>page.locator('.watch-view video').evaluate((v:HTMLVideoElement)=>v.currentTime),{timeout:12000}).toBeGreaterThan(0);expect(partialRequests).toBeGreaterThan(0);expect(complete).toBe(false);
+ complete=true;await expect.poll(()=>page.locator('.watch-view video').evaluate((v:HTMLVideoElement)=>v.duration),{timeout:15000}).toBeGreaterThan(23);await page.getByRole('button',{name:'返回片库'}).click();
+});
+
+test('homepage warms 30 then 50 candidates and details raise prefix priority',async({page})=>{
+ const items=Array.from({length:60},(_,i)=>({...drama,id:String(7710503618658454553n+BigInt(i)),title:`预热测试 ${i}`}));
+ const snapshots:{items:{id:string;priority:number;seconds:number}[];paused:boolean}[]=[];
+ await page.route('**/api/catalog*',route=>route.fulfill({json:{items,hasMore:false,source:'TEST FIXTURE'}}));
+ await page.route('**/api/prewarm',route=>{snapshots.push(route.request().postDataJSON());return route.fulfill({status:202,json:{accepted:0}})});
+ await page.goto('/');await expect.poll(()=>snapshots.some(s=>!s.paused&&s.items.length===30)).toBe(true);
+ await expect.poll(()=>snapshots.some(s=>!s.paused&&s.items.length===50),{timeout:15000}).toBe(true);
+ await page.getByRole('button',{name:'查看《预热测试 0》详情',exact:true}).first().click();
+ await expect.poll(()=>snapshots.some(s=>s.items.some(c=>c.id===drama.id&&c.priority===2&&c.seconds===12))).toBe(true);
+ expect(snapshots.every(s=>s.items.length<=50)).toBe(true);
+});
