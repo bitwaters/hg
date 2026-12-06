@@ -34,6 +34,16 @@ HONGGUO_PUBLIC_URL=http://127.0.0.1:18888
 
 ## 域名与HTTPS
 
+需要通过公网IP直接访问时，只修改服务器未纳入Git的 `.env`，不要修改 `compose.yaml`：
+
+```dotenv
+HONGGUO_BIND_ADDR=0.0.0.0
+HONGGUO_PORT=17890
+HONGGUO_PUBLIC_URL=http://104.233.234.113:17890
+```
+
+这里的IP替换为实际服务器IP。直接公网访问会公开应用，当前应用没有内置访问认证；个人使用优先选择SSH隧道或带认证的HTTPS反向代理。
+
 使用宿主机上的Nginx等反向代理处理HTTPS和访问认证，后端端口保持127.0.0.1。将 `.env` 设置为：
 
 ```dotenv
@@ -79,6 +89,8 @@ server {
 - 健康检查每30秒执行 `hongguo -healthcheck`，不会注册游客设备；正常启动无须请求官方源即可健康。
 
 升级：
+
+所有源码和Compose改动必须先在本地修改、测试、提交并推送到GitHub；服务器只通过 `git pull --ff-only` 获取版本，再构建部署。部署差异只放在未跟踪的 `.env`。若 `git status --short` 出现受版本控制文件改动，应先备份并核对差异，避免在服务器继续积累代码补丁。
 
 ```sh
 git pull --ff-only

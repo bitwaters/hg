@@ -13,7 +13,7 @@ services:
       GOMAXPROCS: "2"
       GOMEMLIMIT: 1536MiB
     ports:
-      - "127.0.0.1:${HONGGUO_PORT:-17890}:17890"
+      - "${HONGGUO_BIND_ADDR:-127.0.0.1}:${HONGGUO_PORT:-17890}:17890"
     volumes:
       - cache:/app/.cache
     read_only: true
