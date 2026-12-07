@@ -11,4 +11,4 @@
 ## 3. Validation and deployment
 - [x] 3.1 Run Go race/vet and frontend unit/browser regressions including transitions.
 - [x] 3.2 Run five consecutive episodes with autoplay and preload enabled, record boundary measurements.
-- [ ] 3.3 Update docs, push tested code and deploy through server git pull and Compose.
+- [x] 3.3 Update docs, push tested code and deploy through server git pull and Compose.
