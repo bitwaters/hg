@@ -6,6 +6,10 @@ The system SHALL preserve highest quality and remux supported HEVC Main or H264 
 #### Scenario: Unsupported decoder
 - **WHEN** codec support is unknown or decoding fails
 - **THEN** compatibility output is requested without lowering resolution or retrying HEVC repeatedly.
+#### Scenario: Tiny terminal fragment
+- **WHEN** a remuxed video has a very short final fragment
+- **THEN** all samples and published bytes remain intact and the browser naturally reaches ended and can advance to the next episode.
+
 ### Requirement: Independent identity capacity
 The system SHALL default to 256 persistent profiles, 32 SDK runtimes and 64 active watch sessions, with configurable limits. Reclaiming an idle runtime MUST preserve its device and library.
 #### Scenario: More than 32 stored profiles
