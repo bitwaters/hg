@@ -23,7 +23,7 @@ func (a *adapter) servePlaybackEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch e.Event {
-	case "hls-error", "network-retry", "media-recovery", "stall-start", "stall-end", "mp4-fallback":
+	case "hls-error", "network-retry", "media-recovery", "codec-fallback", "stall-start", "stall-end", "mp4-fallback":
 	default:
 		w.WriteHeader(400)
 		return

@@ -218,3 +218,12 @@ func TestProductionGrowthDoesNotDoubleChargeExistingReservation(t *testing.T) {
 		t.Fatal("reservation not updated")
 	}
 }
+
+func TestCodecFallbackIsAcceptedInPlaybackTelemetry(t *testing.T) {
+	a, m := testCache(t)
+	w := httptest.NewRecorder()
+	a.servePlaybackEvents(w, httptest.NewRequest("POST", "/api/playback-events", strings.NewReader(`{"event":"codec-fallback","detail":"","status":0,"elapsedMs":0}`)))
+	if w.Code != 204 || len(m.events) != 1 || m.events[0].Event != "codec-fallback" {
+		t.Fatal("fallback telemetry rejected", w.Code)
+	}
+}
