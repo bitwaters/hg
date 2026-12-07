@@ -19,7 +19,7 @@ export class PlayerSlot {
   // remove the browser's fullscreen element.
   this.art.controls.add({name:'fullscreen',position:'right',html:this.art.icons.fullscreenOn,tooltip:'全屏',click:()=>{if(document.fullscreenElement)void document.exitFullscreen();else void root.requestFullscreen().catch(()=>{})}});
   this.art.controls.add({name:'fullscreenWeb',position:'right',html:this.art.icons.fullscreenWebOn,tooltip:'网页全屏',click:()=>root.classList.toggle('watch-media-fullscreen')});
-  this.stream=attachStream(this.video,url,message=>{this.failed=true;this.onError(message)},warm);
+  this.stream=attachStream(this.video,url,message=>{this.failed=true;queueMicrotask(()=>{if(!this.stopped)this.onError(message)})},warm);
  }
  get video(){return this.art.video}
  checkReady(speed:number,duration?:number){

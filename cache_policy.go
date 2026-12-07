@@ -211,7 +211,7 @@ func (m *mediaCoordinator) cleanLocked(need int64) bool {
 			}
 		}
 		protected := e.protected(now)
-		if e.active && now.After(e.pin) && len(e.leases) == 0 && e.background && e.cancel != nil {
+		if e.active && now.After(e.pin) && len(e.leases) == 0 && e.background && e.cancel != nil && !(e.nextDemand && m.entryDemandLocked(e)) {
 			e.cancel()
 		}
 		if protected {

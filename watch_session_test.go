@@ -145,3 +145,27 @@ func TestSharedNextDemandSurvivesOneBrowserLeaving(t *testing.T) {
 		t.Fatal("unauthorized viewer protected foreign media")
 	}
 }
+
+func TestQueuedNextRemainsProtectedBeyondInitialPin(t *testing.T) {
+	a, m := testCache(t)
+	series := "7710503618658454553"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e := cacheEntry(t, m, "queued-next", packageRecord{Result: inspection{SeriesID: series, CurrentEpisode: 2}}, 0)
+	e.owner = a
+	e.active = true
+	e.background = true
+	e.nextDemand = true
+	e.cancel = cancel
+	e.pin = time.Now().Add(-time.Minute)
+	m.watching = map[string]*watchSession{"live": {owner: a, series: series, episode: 1, next: 2, until: time.Now().Add(time.Minute)}}
+	m.cleanLocked(0)
+	if ctx.Err() != nil {
+		t.Fatal("live queued next canceled when startup pin expired")
+	}
+	delete(m.watching, "live")
+	m.cleanLocked(0)
+	if ctx.Err() == nil {
+		t.Fatal("abandoned producer did not cancel")
+	}
+}
