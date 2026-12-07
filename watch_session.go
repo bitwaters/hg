@@ -13,6 +13,7 @@ import (
 type watchSession struct {
 	owner         *adapter
 	series        string
+	quality       string
 	episode, next int
 	until         time.Time
 }
@@ -58,18 +59,40 @@ func (m *mediaCoordinator) confirmNextLocked(e *cachedMedia, ctx context.Context
 		e.pin = time.Now().Add(90 * time.Second)
 	}
 }
+func (m *mediaCoordinator) currentJobDemandLocked(a *adapter, j *preparationJob) bool {
+	if !strings.HasPrefix(j.key, a.profileID+"/") {
+		return false
+	}
+	for _, s := range m.watching {
+		quality := s.quality
+		if quality == "" {
+			quality = "best"
+		}
+		if s.owner == a && time.Now().Before(s.until) && j.episode == s.episode && strings.HasSuffix(j.page, "/player/"+s.series) && requestedQuality(j.ctx) == quality {
+			return true
+		}
+	}
+	return false
+}
 func (a *adapter) serveWatchSession(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(405)
 		return
 	}
 	var in struct {
-		Session, Series string
-		Episode, Next   int
-		Release         bool
+		Session, Series, Quality string
+		Episode, Next            int
+		Release                  bool
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&in) != nil || !profilePattern.MatchString(in.Session) {
 		writeJSON(w, 400, map[string]string{"error": "观看会话无效"})
+		return
+	}
+	if in.Quality == "" {
+		in.Quality = "best"
+	}
+	if len(in.Quality) > 24 {
+		writeJSON(w, 400, map[string]string{"error": "清晰度无效"})
 		return
 	}
 	if !in.Release {
@@ -99,10 +122,16 @@ func (a *adapter) serveWatchSession(w http.ResponseWriter, r *http.Request) {
 	if in.Release {
 		delete(m.watching, key)
 	} else {
-		m.watching[key] = &watchSession{a, in.Series, in.Episode, in.Next, now.Add(25 * time.Second)}
+		m.watching[key] = &watchSession{owner: a, series: in.Series, quality: in.Quality, episode: in.Episode, next: in.Next, until: now.Add(25 * time.Second)}
 	}
 	for _, e := range m.files {
 		if !e.active || !e.background || e.watched(now) || e.cancel == nil {
+			continue
+		}
+		if !in.Release && e.authorized(a) && e.record != nil && e.record.Result.SeriesID == in.Series && e.record.Result.CurrentEpisode == in.Episode && (in.Quality == "best" || in.Quality == e.record.Result.Quality || strings.HasSuffix(e.requestKey, "/"+in.Quality)) {
+			e.background = false
+			e.wantFull = true
+			m.markDemandLocked(e, a)
 			continue
 		}
 		if !e.nextDemand {
@@ -116,6 +145,14 @@ func (a *adapter) serveWatchSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, j := range m.jobs {
+		if m.currentJobDemandLocked(a, j) {
+			j.bg = false
+			continue
+		}
+		if j.waiters == 0 && strings.HasPrefix(j.key, a.profileID+"/") {
+			j.cancel()
+			continue
+		}
 		if j.bg && !j.next && !in.Release {
 			j.cancel()
 		}

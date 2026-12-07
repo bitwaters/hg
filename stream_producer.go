@@ -418,7 +418,7 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 						stop()
 					} else if playlist != "" {
 						m.Lock()
-						if !readyOnce && validFirstSegment(entry.path) && (seconds > 0 || startupReady(playlistSeconds(playlist), time.Since(start).Seconds(), pb.DurationSeconds, strings.Contains(playlist, "#EXT-X-ENDLIST"))) {
+						if !readyOnce && validFirstSegment(entry.path) && (seconds > 0 && !entry.wantFull || startupReady(playlistSeconds(playlist), time.Since(start).Seconds(), pb.DurationSeconds, strings.Contains(playlist, "#EXT-X-ENDLIST"))) {
 							readyOnce = true
 							entry.record.FirstMS = time.Since(start).Milliseconds()
 							close(ready)

@@ -352,7 +352,19 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 		m.Lock()
 		j.waiters--
 		if j.waiters == 0 {
-			j.cancel()
+			if bg && prefixSeconds(ctx) > 0 && j.ctx.Err() == nil {
+				// Detail/home unmount can arrive just before the foreground
+				// request. Give only prefix work a bounded handoff window.
+				time.AfterFunc(1500*time.Millisecond, func() {
+					m.Lock()
+					defer m.Unlock()
+					if m.jobs[j.key] == j && j.waiters == 0 && !m.currentJobDemandLocked(a, j) {
+						j.cancel()
+					}
+				})
+			} else {
+				j.cancel()
+			}
 		}
 		m.Unlock()
 	}()

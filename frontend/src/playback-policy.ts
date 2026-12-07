@@ -4,3 +4,31 @@ export function reportPlayback(event:string,detail='',status=0,elapsedMs=0){void
 // The resume threshold must be reachable with a 45-second main buffer even
 // at 2x speed; otherwise a seek could suspend standby loading until the tail.
 export function preloadResumeTarget(speed:number):number{return Math.min(28,40/Math.max(.25,speed))}
+
+export type StartupNetwork={speed:number;elapsedMs:number;growthRate:number;increments:number};
+// Keep the established runway unless repeated observations show sustained
+// download capacity well above consumption. This never changes server readiness.
+export function measuredStartupTarget(duration:number,remaining:number,n:StartupNetwork):number{
+ const conservative=startupTarget(duration,remaining),speed=Number.isFinite(n.speed)?Math.max(.25,n.speed):1;
+ if(n.elapsedMs<1000||n.increments<2||!Number.isFinite(n.growthRate)||n.growthRate<speed*1.6)return conservative;
+ return Math.min(conservative,Math.max(4,4*speed));
+}
+export class StartupProbe {
+ private firstAt:number|undefined;
+ private initial=0;
+ private last=0;
+ private increments=0;
+ observe(now:number,buffered:number,speed:number):StartupNetwork{
+  if(buffered+.25<this.last){this.firstAt=undefined;this.increments=0}
+  // The first appended segment may already have finished downloading before
+  // loadedmetadata. Treat it as a baseline, never as zero-time throughput.
+  if(this.firstAt===undefined){
+   this.last=buffered;
+   if(buffered>0){this.firstAt=now;this.initial=buffered;this.increments=0}
+   return{speed,elapsedMs:0,growthRate:0,increments:0};
+  }
+  if(buffered>this.last+.25)this.increments++;
+  this.last=buffered;const elapsedMs=Math.max(0,now-this.firstAt);
+  return{speed,elapsedMs,growthRate:elapsedMs>0?(buffered-this.initial)/(elapsedMs/1000):0,increments:this.increments};
+ }
+}

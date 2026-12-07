@@ -12,3 +12,8 @@
 - [x] 3.1 Run Go race/vet and frontend unit/browser regressions including transitions.
 - [x] 3.2 Run five consecutive episodes with autoplay and preload enabled, record boundary measurements.
 - [x] 3.3 Update docs, push tested code and deploy through server git pull and Compose.
+
+## 4. Smooth startup follow-up
+- [x] 4.1 Add measured startup buffering and reuse supplied detail without redundant lookup.
+- [x] 4.2 Preserve selected-episode prewarm on watch registration and use a unified poster preparation surface.
+- [ ] 4.3 Validate fast/slow startup, existing playback regressions, push and deploy.

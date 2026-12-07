@@ -117,10 +117,11 @@ test('preparation displays streamed stages, real download percentage and cancell
     };
   });
   await page.goto('/'); await page.getByRole('button', { name: '立即播放', exact: true }).first().click();
+  await page.getByText('查看准备进度',{exact:true}).click();
   await expect(page.getByRole('heading', { name: '正在下载这一集' })).toBeVisible();
   await expect(page.getByRole('progressbar', { name: '视频下载进度' })).toHaveAttribute('value', '50');
   await expect(page.locator('.preparation-time')).toHaveText(/已等待 [1-9]\d* 秒/);
-  await expect(page.getByRole('heading', { name: '正在为浏览器处理视频' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '服务器正在准备视频' })).toBeVisible();
   await expect(page.getByRole('progressbar')).toHaveCount(0);
   await page.getByRole('button', { name: '返回片库' }).click();
   await expect.poll(() => page.locator('html').getAttribute('data-stream-cancelled')).toBe('true');
@@ -281,4 +282,29 @@ test('five HLS episodes reuse buffered slots and preserve a visible frame throug
  }
  await expect.poll(()=>active.evaluate((v:HTMLVideoElement)=>v.ended),{timeout:18000}).toBe(true);
  expect(foreground).toBe(1);expect(background).toBe(4);
+});
+
+test('detail metadata is reused and preparation cover remains until first frame',async({page})=>{
+ const clip=await readFile('/tmp/hongguo-ui-test.mp4');let detailCalls=0;let release!:()=>void;const hold=new Promise<void>(r=>release=r);
+ await page.route('**/api/series*',r=>{detailCalls++;return r.fulfill({json:{...detail,cover:'/test-poster.svg'}})});
+ await page.route('**/test-poster.svg',r=>r.fulfill({body:'<svg xmlns="http://www.w3.org/2000/svg" width="90" height="160"><rect width="90" height="160" fill="#501818"/></svg>',contentType:'image/svg+xml'}));
+ await page.route('**/api/inspect*',r=>r.fulfill({json:{state:'media_ready',mediaUrl:'/api/media/held-first-frame'}}));
+ await page.route('**/api/media/held-first-frame',async r=>{await hold;await r.fulfill({body:clip,contentType:'video/mp4'}).catch(()=>{})});
+ try{
+  await page.goto('/');await page.getByRole('button',{name:'查看《回归测试短剧》详情',exact:true}).click();await page.getByRole('dialog').getByRole('button',{name:'立即播放',exact:true}).click();
+  await expect(page.locator('.screen-state')).toBeVisible();await expect(page.locator('.preparation-art')).toHaveAttribute('src','/test-poster.svg');
+  await expect(page.locator('.preparation-steps')).not.toBeVisible();await expect(page.getByText('本机处理',{exact:true})).toHaveCount(0);
+  expect(detailCalls).toBe(1);await page.screenshot({path:'/tmp/hongguo-startup-cover.png'});release();await expect(page.locator('.screen-state')).toHaveCount(0);await expect.poll(()=>page.locator('.is-active video').evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
+ }finally{release()}
+});
+
+for(const fast of [true,false])test(`startup ${fast?'advances on sustained fast growth':'keeps safe buffering on slow growth'}`,async({page})=>{
+ const token=(fast?'c':'d').repeat(40),base=`/api/media/${token}/`;let complete=false;
+ const manifest=await readFile('/tmp/hongguo-hls-fixture/index.m3u8','utf8');const partial:string[]=[];let segments=0;for(const line of manifest.split('\n')){if(line.startsWith('#EXTINF:')&&segments>=4)break;if(line.endsWith('.m4s'))segments++;partial.push(line)}
+ await page.route('**/api/inspect*',r=>r.fulfill({json:{state:'media_ready',mediaUrl:base+'index.m3u8',durationSeconds:120,quality:'1080p',qualities:['1080p']}}));
+ await page.route(`**${base}*`,async r=>{const name=new URL(r.request().url()).pathname.split('/').pop()!;if(name==='index.m3u8')return r.fulfill({body:complete?manifest:partial.join('\n')+'\n',contentType:'application/vnd.apple.mpegurl'});if(name.startsWith('seg'))await new Promise(resolve=>setTimeout(resolve,fast?600:1800));await r.fulfill({body:await readFile('/tmp/hongguo-hls-fixture/'+name),contentType:'video/mp4'}).catch(()=>{})});
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();
+ if(fast){await expect.poll(()=>page.locator('video').first().evaluate((v:HTMLVideoElement)=>v.currentTime),{timeout:10000}).toBeGreaterThan(0);expect(complete).toBe(false)}
+ else{await expect.poll(()=>page.locator('video').first().evaluate((v:HTMLVideoElement)=>v.buffered.length?v.buffered.end(0):0),{timeout:15000}).toBeGreaterThan(7);expect(await page.locator('video').first().evaluate((v:HTMLVideoElement)=>v.currentTime)).toBe(0);await expect(page.locator('.screen-state')).toBeVisible();complete=true;await expect.poll(()=>page.locator('.is-active video').evaluate((v:HTMLVideoElement)=>v.currentTime),{timeout:15000}).toBeGreaterThan(0)}
+ await page.getByRole('button',{name:'返回片库'}).click();
 });

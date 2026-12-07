@@ -23,3 +23,14 @@ The system SHALL protect active and next episode leases, bound memory to two med
 #### Scenario: Cache pressure during playback
 - **WHEN** cache usage reaches the high watermark
 - **THEN** unprotected media are removed towards the low watermark and failed deletions remain charged
+
+### Requirement: Measured first playback startup
+The player SHALL use sustained measured buffer growth to shorten startup when safe, retain conservative buffering on slow or unknown connections, and reuse fresh detail metadata. Preparation SHALL preserve the poster until a decoded frame appears and expose technical stages only on request.
+
+#### Scenario: Safe rapid download
+- **WHEN** sustained media buffer growth exceeds consumption with a safety margin
+- **THEN** playback begins with a smaller speed-aware buffer without weakening the server production safeguard
+
+#### Scenario: Selected episode already warming
+- **WHEN** the browser opens the player for its warming episode
+- **THEN** watch registration promotes that episode instead of canceling it as unrelated speculation

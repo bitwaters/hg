@@ -169,3 +169,86 @@ func TestQueuedNextRemainsProtectedBeyondInitialPin(t *testing.T) {
 		t.Fatal("abandoned producer did not cancel")
 	}
 }
+
+func TestWatchRegistrationPromotesSelectedWarmEpisode(t *testing.T) {
+	a, m := testCache(t)
+	a.profileID = strings.Repeat("b", 40)
+	series := "7710503618658454553"
+	sid := strings.Repeat("c", 40)
+	targetCtx, targetCancel := context.WithCancel(context.Background())
+	defer targetCancel()
+	otherCtx, otherCancel := context.WithCancel(context.Background())
+	defer otherCancel()
+	target := cacheEntry(t, m, "selected-warm", packageRecord{Result: inspection{SeriesID: series, CurrentEpisode: 1, Quality: "1080p"}}, time.Minute)
+	target.owner = a
+	target.active = true
+	target.background = true
+	target.cancel = targetCancel
+	other := cacheEntry(t, m, "other-warm", packageRecord{Result: inspection{SeriesID: series, CurrentEpisode: 3}}, time.Minute)
+	other.owner = a
+	other.active = true
+	other.background = true
+	other.cancel = otherCancel
+	w := httptest.NewRecorder()
+	a.serveWatchSession(w, httptest.NewRequest("POST", "/api/watch-session", strings.NewReader(`{"session":"`+sid+`","series":"`+series+`","episode":1,"next":2,"quality":"best"}`)))
+	if w.Code != 200 || targetCtx.Err() != nil || target.background || !target.wantFull || otherCtx.Err() == nil {
+		t.Fatal("selected warm episode was not promoted independently")
+	}
+}
+func TestDetachedPrefixWorkerSurvivesForegroundHandoff(t *testing.T) {
+	a, m := testCache(t)
+	a.profileID = strings.Repeat("b", 40)
+	series := "7710503618658454553"
+	sid := strings.Repeat("c", 40)
+	started := make(chan context.Context, 1)
+	finish := make(chan struct{})
+	defer close(finish)
+	a.prepare = func(ctx context.Context, _ string, _ int) (*inspection, error) {
+		started <- ctx
+		select {
+		case <-finish:
+			return &inspection{State: "media_ready"}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	ctx, cancel := context.WithCancel(context.WithValue(context.WithValue(context.Background(), backgroundKey{}, true), prefixKey{}, 12))
+	done := make(chan error, 1)
+	go func() { _, e := a.inspectGuestContext(ctx, series, 1); done <- e }()
+	work := <-started
+	cancel()
+	if <-done != context.Canceled {
+		t.Fatal("detached request not canceled")
+	}
+	w := httptest.NewRecorder()
+	a.serveWatchSession(w, httptest.NewRequest("POST", "/api/watch-session", strings.NewReader(`{"session":"`+sid+`","series":"`+series+`","episode":1,"next":2}`)))
+	time.Sleep(1700 * time.Millisecond)
+	if work.Err() != nil {
+		t.Fatal("selected prefix worker canceled before foreground joined")
+	}
+	m.Lock()
+	for _, j := range m.jobs {
+		j.cancel()
+	}
+	m.Unlock()
+}
+
+func TestWatchPromotesRequestedQualityFallback(t *testing.T) {
+	a, m := testCache(t)
+	a.profileID = strings.Repeat("b", 40)
+	series := "7710503618658454553"
+	sid := strings.Repeat("c", 40)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e := cacheEntry(t, m, "fallback-warm", packageRecord{Result: inspection{SeriesID: series, CurrentEpisode: 1, Quality: "720p"}}, time.Minute)
+	e.owner = a
+	e.active = true
+	e.background = true
+	e.cancel = cancel
+	e.requestKey = "selected/1080p"
+	w := httptest.NewRecorder()
+	a.serveWatchSession(w, httptest.NewRequest("POST", "/api/watch-session", strings.NewReader(`{"session":"`+sid+`","series":"`+series+`","episode":1,"quality":"1080p"}`)))
+	if w.Code != 200 || ctx.Err() != nil || e.background || !e.wantFull {
+		t.Fatal("official quality fallback discarded during handoff")
+	}
+}
