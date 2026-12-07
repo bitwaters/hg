@@ -70,7 +70,7 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_http_version 1.1;
         proxy_buffering off;
-        proxy_read_timeout 180s;
+        proxy_read_timeout 400s;
     }
 }
 ```

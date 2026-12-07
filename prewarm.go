@@ -18,20 +18,23 @@ type warmCandidate struct {
 	Seconds  int    `json:"seconds"`
 }
 type warmRetry struct {
-	Attempts int
-	At       time.Time
+	Attempts    int
+	Preemptions int
+	At          time.Time
 }
 type warmSession struct {
 	generation uint64
 	retries    map[string]warmRetry
 	owner      *adapter
 	updated    time.Time
+	codec      string
 	quality    string
 	items      []warmCandidate
 	done       map[string]bool
 	active     map[string]context.CancelFunc
 }
 type warmRequest struct {
+	Codec   string          `json:"codec"`
 	Session string          `json:"session"`
 	Quality string          `json:"quality"`
 	Paused  bool            `json:"paused"`
@@ -81,7 +84,7 @@ func (a *adapter) servePrewarm(w http.ResponseWriter, r *http.Request) {
 		s = &warmSession{owner: a, done: map[string]bool{}, active: map[string]context.CancelFunc{}, retries: map[string]warmRetry{}}
 		m.warming[key] = s
 	}
-	if s.quality != in.Quality {
+	if s.quality != in.Quality || s.codec != in.Codec {
 		for _, cancel := range s.active {
 			cancel()
 		}
@@ -89,6 +92,7 @@ func (a *adapter) servePrewarm(w http.ResponseWriter, r *http.Request) {
 		s.done = map[string]bool{}
 		s.retries = map[string]warmRetry{}
 	}
+	s.codec = in.Codec
 	s.quality = in.Quality
 	s.updated = time.Now()
 	s.items = in.Items
@@ -147,6 +151,10 @@ func (m *mediaCoordinator) runWarmQueue() {
 			m.Unlock()
 			continue
 		}
+		if m.startPopularLocked(now) {
+			m.Unlock()
+			continue
+		}
 		type choice struct {
 			s *warmSession
 			c warmCandidate
@@ -176,6 +184,7 @@ func (m *mediaCoordinator) runWarmQueue() {
 		generation := s.generation
 		ctx, cancel := context.WithTimeout(context.Background(), 160*time.Second)
 		ctx = context.WithValue(ctx, qualityKey{}, s.quality)
+		ctx = context.WithValue(ctx, codecPolicyKey{}, s.codec == "hevc-main")
 		ctx = context.WithValue(ctx, backgroundKey{}, true)
 		ctx = context.WithValue(ctx, prefixKey{}, c.Seconds)
 		s.active[key] = cancel
@@ -236,10 +245,12 @@ func (s *warmSession) finish(key string, success, canceled bool, now time.Time) 
 		s.retries = map[string]warmRetry{}
 	}
 	r := s.retries[key]
-	if !canceled {
+	if canceled {
+		r.Preemptions++
+	} else {
 		r.Attempts++
 	}
-	delay := time.Duration(1<<min(r.Attempts, 3)) * 5 * time.Second
+	delay := time.Duration(1<<min(max(r.Attempts, r.Preemptions), 5)) * 5 * time.Second
 	r.At = now.Add(delay)
 	s.retries[key] = r
 }

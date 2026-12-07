@@ -11,8 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/beilunyang/openhongguo/adapters"
-	"github.com/beilunyang/openhongguo/adapters/httptransport"
 	"github.com/beilunyang/openhongguo/sdk"
 	"github.com/beilunyang/openhongguo/sdk/model"
 )
@@ -61,18 +59,11 @@ func (t tracingTransport) Do(ctx context.Context, req *sdk.Request) (*sdk.Respon
 	return res, err
 }
 
-func (a *adapter) guestClient() (*sdk.Client, error) {
-	a.sdkOnce.Do(func() {
-		profile := a.devicePath()
-		if err := os.MkdirAll(filepath.Dir(profile), 0700); err != nil {
-			a.sdkError = errors.New("无法创建本地设备目录")
-			return
-		}
-		a.sdkClient, a.sdkError = adapters.NewClient(profile, sdk.Options{RetryAttempts: 1, DeviceResets: sdk.Int(0), Transport: tracingTransport{base: httptransport.New()}})
-	})
-	return a.sdkClient, a.sdkError
-}
 func guestError(err error) (string, string) {
+	var capacity *capacityError
+	if errors.As(err, &capacity) {
+		return capacity.Code, capacity.Message
+	}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout", "游客接口请求超时，尚未确认内容可用性。"
@@ -138,8 +129,12 @@ func (a *adapter) inspectGuestRaw(parent context.Context, input string, number i
 	if err = os.MkdirAll(filepath.Dir(profile), 0700); err != nil {
 		return nil, errors.New("无法创建本地设备目录")
 	}
-	client, err := a.guestClient()
+	client, releaseGuest, err := a.acquireGuest(ctx)
+	defer releaseGuest()
 	if err != nil {
+		if capacityFailure(err) {
+			return nil, err
+		}
 		return nil, errors.New("匿名 SDK 初始化失败")
 	}
 	fail := func(err error) (*inspection, error) {
@@ -199,6 +194,12 @@ func (a *adapter) inspectGuestRaw(parent context.Context, input string, number i
 	}
 	<-a.playSlot
 	slotHeld = false
+	releaseGuest()
+	cancel()
+	ctx = context.WithValue(parent, traceContextKey{}, &g.Requests)
+	if release, ok := ctx.Value(setupReleaseKey{}).(func()); ok {
+		release()
+	}
 	r.Protected = pb.Protected
 	for _, s := range pb.Streams {
 		u, _ := url.Parse(s.URL)
@@ -215,6 +216,9 @@ func (a *adapter) inspectGuestRaw(parent context.Context, input string, number i
 	media, err := a.prepareMedia(ctx, pb)
 	if err != nil {
 		g.ErrorCode = "media_preparation_failed"
+		if capacityFailure(err) {
+			g.ErrorCode, _ = guestError(err)
+		}
 		g.Message = err.Error()
 		r.Notes = append(r.Notes, g.Message)
 		return r, nil
@@ -225,12 +229,13 @@ func (a *adapter) inspectGuestRaw(parent context.Context, input string, number i
 		r.MediaType = "hls"
 		r.DurationSeconds = pb.DurationSeconds
 	}
+	r.OutputCodec = a.playbackStatus(r).OutputCodec
 	r.Quality, r.Qualities, r.Fallback = playbackChoices(pb, requestedQuality(ctx))
 	r.MediaSource = "官方游客接口 → 官方 CDN → 本机 FFmpeg → " + r.MediaType
 	r.State = "media_ready"
 	reportPreparation(ctx, "ready")
 	g.Stage = "media_ready"
-	r.Notes = append(r.Notes, "官方 CDN 视频已在本机转为 H.264/AAC MP4。尚需通过浏览器播放事件验证实际播放。", "缓存有容量及过期上限；媒体身份和密钥仅保留在本机。")
+	r.Notes = append(r.Notes, "按浏览器能力重封装原编码或生成 H.264/AAC 兼容输出。实际播放通过浏览器首帧确认。", "缓存有容量及过期上限；媒体身份和密钥仅保留在本机。")
 	a.mediaMu.Lock()
 	defer a.mediaMu.Unlock()
 	if a.guestResults == nil {

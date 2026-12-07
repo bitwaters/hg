@@ -1,3 +1,4 @@
+import {playbackCodec} from './codec-capability';
 import {useEffect} from 'react';
 import {ensureProfile} from './api';
 import {recommendationCandidates} from './warm-candidates.ts';
@@ -6,7 +7,7 @@ import {sessionID} from './session-id';
 export const warmSessionID=sessionID;
 export async function updatePrewarm(session:string,quality:string,items:WarmCandidate[],paused=false,signal?:AbortSignal){
  await ensureProfile();if(signal?.aborted)return;
- const response=await fetch('/api/prewarm',{method:'POST',signal,keepalive:paused,headers:{'Content-Type':'application/json'},body:JSON.stringify({session,quality,items:items.slice(0,50),paused})});
+ const response=await fetch('/api/prewarm',{method:'POST',signal,keepalive:paused,headers:{'Content-Type':'application/json'},body:JSON.stringify({session,quality,codec:await playbackCodec(),items:items.slice(0,50),paused})});
  if(!response.ok)throw new Error('预热暂不可用');
 }
 export function useRecommendationPrewarm(ids:string[],quality:string,enabled:boolean){

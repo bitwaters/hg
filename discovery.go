@@ -77,7 +77,8 @@ func (a *adapter) serveRelated(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()
-	c, e := a.guestClient()
+	c, releaseGuest, e := a.acquireGuest(ctx)
+	defer releaseGuest()
 	if e != nil {
 		apiError(w, e)
 		return

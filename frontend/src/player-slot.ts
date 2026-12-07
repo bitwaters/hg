@@ -15,6 +15,7 @@ export class PlayerSlot {
   this.url=url;this.onError=onError;this.host=document.createElement('div');this.host.className='playback-slot';this.host.dataset.role=warm?'next':'current';this.host.inert=true;this.host.setAttribute('aria-hidden','true');root.append(this.host);
   this.art=new Artplayer({container:this.host,url,type:'managed',customType:{managed:()=>{}},theme:'#e50914',lang:'zh-cn',volume:.8,autoplay:false,autoSize:false,autoMini:false,mutex:false,setting:true,playbackRate:true,hotkey:false,pip:true,fullscreen:false,fullscreenWeb:false,moreVideoAttr:{playsInline:true,preload:'auto'}});
   this.video.muted=warm;
+  this.video.addEventListener('error',()=>{if(warm&&!this.stopped&&!this.failed){this.failed=true;this.onError('视频解码失败')}});
   // Fullscreen belongs to the stable outer surface, so switching slots cannot
   // remove the browser's fullscreen element.
   this.art.controls.add({name:'fullscreen',position:'right',html:this.art.icons.fullscreenOn,tooltip:'全屏',click:()=>{if(document.fullscreenElement)void document.exitFullscreen();else void root.requestFullscreen().catch(()=>{})}});

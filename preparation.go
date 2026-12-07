@@ -27,6 +27,9 @@ func nextDemand(ctx context.Context) bool { v, _ := ctx.Value(nextDemandKey{}).(
 func mp4Delivery(ctx context.Context) bool { v, _ := ctx.Value(deliveryKey{}).(bool); return v }
 func playbackCacheQuality(ctx context.Context) string {
 	q := requestedQuality(ctx)
+	if hevcDelivery(ctx) {
+		q += "~hevc"
+	}
 	if mp4Delivery(ctx) {
 		q += "~mp4"
 	}
@@ -47,6 +50,7 @@ func playbackRequestContext(r *http.Request) context.Context {
 	}
 	ctx := context.WithValue(r.Context(), qualityKey{}, q)
 	ctx = context.WithValue(ctx, deliveryKey{}, r.URL.Query().Get("delivery") == "mp4")
+	ctx = context.WithValue(ctx, codecPolicyKey{}, r.URL.Query().Get("codec") == "hevc-main")
 	if r.URL.Query().Get("scope") == "prefix" {
 		n, _ := strconv.Atoi(r.URL.Query().Get("seconds"))
 		if n < 8 {
@@ -120,6 +124,8 @@ type preparationJob struct {
 	err      error
 }
 type cachedMedia struct {
+	queued        bool
+	queuedAt      time.Time
 	writeMu       sync.Mutex
 	owner         *adapter
 	token, path   string
@@ -171,6 +177,7 @@ type mediaCoordinator struct {
 	watching        map[string]*watchSession
 	sessionVersions map[string]sessionVersion
 	processingQueue *priorityQueue
+	popularActive   bool
 	warmActive      int
 	foregroundUntil time.Time
 	recent          map[*adapter][]string
@@ -209,6 +216,9 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 	reportPreparation(ctx, "queued")
 	m := a.mediaCoordinator()
 	m.Lock()
+	if !bg {
+		m.metrics.PlaybackRequests++
+	}
 	watch, _ := ctx.Value(watchKey{}).(string)
 	if !bg && profilePattern.MatchString(watch) {
 		m.ensureIntentLocked(a, watch, page, n, requestedQuality(ctx))
@@ -218,7 +228,7 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 	if !bg {
 		m.foregroundUntil = time.Now().Add(3 * time.Second)
 	}
-	if !bg {
+	if !bg || next {
 		targetToken := ""
 		u, _ := url.Parse(page)
 		ids := pagePath.FindStringSubmatch(u.Path)
@@ -237,6 +247,7 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 					continue
 				}
 				if !entry.nextDemand {
+					entry.abandoned = true
 					entry.cancel()
 				}
 			}
@@ -256,6 +267,9 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 			token := strings.Split(strings.TrimPrefix(cached.MediaURL, "/api/media/"), "/")[0]
 			if entry := m.files[token]; entry != nil {
 				entry.background = false
+				if entry.record != nil && entry.record.Complete {
+					m.metrics.CompleteCacheHits++
+				}
 			}
 		}
 		m.Unlock()
@@ -271,17 +285,23 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 		j = nil
 	}
 	if j == nil {
+		if len(m.jobs) >= sessionCapacity()*2 {
+			m.Unlock()
+			return nil, &capacityError{"queue_full", "视频准备请求较多，请稍后重试"}
+		}
 		if bg && !next && !m.backgroundAllowedLocked() {
 			m.Unlock()
 			return nil, errors.New("后台预热暂缓")
 		}
 
-		worker, cancel := context.WithTimeout(context.Background(), 160*time.Second)
+		worker, cancel := context.WithTimeout(context.Background(), 360*time.Second)
 		worker = context.WithValue(worker, qualityKey{}, requestedQuality(ctx))
 		worker = context.WithValue(worker, backgroundKey{}, bg)
 		worker = context.WithValue(worker, nextDemandKey{}, next)
 		worker = context.WithValue(worker, watchKey{}, watch)
 		worker = context.WithValue(worker, deliveryKey{}, mp4Delivery(ctx))
+		worker = context.WithValue(worker, codecPolicyKey{}, hevcDelivery(ctx))
+		worker = context.WithValue(worker, popularKey{}, popularDelivery(ctx))
 		worker = context.WithValue(worker, prefixKey{}, prefixSeconds(ctx))
 		reservation := &reservationTicket{}
 		worker = context.WithValue(worker, reservationKey{}, reservation)
@@ -301,16 +321,13 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 				} else {
 					m.Lock()
 					result = a.cachedPlaybackContextLocked(worker, page, n, playbackCacheQuality(worker))
-					ok := result != nil || m.admitLocked(preparationReservation, bg)
-					if ok && result == nil {
-						m.reserved += preparationReservation
-						reservation.remaining = preparationReservation
-					}
+					ok := worker.Err() == nil
 					m.Unlock()
 					if !ok {
 						err = errors.New("媒体缓存空间不足，请关闭其他播放页面后重试")
 					} else if result == nil {
-						work := context.WithValue(worker, progressContextKey{}, progressCallback(func(p preparationProgress) { m.Lock(); job.progress = p; m.Unlock() }))
+						work := context.WithValue(worker, setupReleaseKey{}, release)
+						work = context.WithValue(work, progressContextKey{}, progressCallback(func(p preparationProgress) { m.Lock(); job.progress = p; m.Unlock() }))
 						if a.prepare != nil {
 							result, err = a.prepare(work, input, n)
 						} else {
@@ -477,10 +494,19 @@ func (a *adapter) cleanOrphanMedia() { a.restorePackages() }
 
 // Maintenance also runs when the browser is closed and no API requests arrive.
 func (a *adapter) startCacheMaintenance() {
+	a.sdkPoolOnce.Do(func() {
+		if a.sdkPool == nil {
+			a.sdkPool = &runtimePool{entries: map[*adapter]*sdkRuntime{}}
+		}
+	})
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for range ticker.C {
+			a.sdkPool.Lock()
+			for a.sdkPool.reclaimLocked(time.Now(), false) {
+			}
+			a.sdkPool.Unlock()
 			m := a.mediaCoordinator()
 			m.Lock()
 			m.reconcileDemandsLocked()
@@ -519,7 +545,7 @@ func (a *adapter) cachedPlaybackContextLocked(ctx context.Context, page string, 
 		if e.record != nil && !e.record.Complete && !e.active && e.record.PrefixSeconds > 0 && prefixSeconds(ctx) == 0 && e.resume != nil && e.streamErr == nil {
 			e.pin = time.Now().Add(90 * time.Second)
 			if !e.promoting {
-				need := max(int64(0), preparationReservation-e.size)
+				need := int64(0)
 				bg, _ := ctx.Value(backgroundKey{}).(bool)
 				if bg && !nextDemand(ctx) && !a.coordinator.backgroundAllowedLocked() {
 					return nil
@@ -532,7 +558,7 @@ func (a *adapter) cachedPlaybackContextLocked(ctx context.Context, page string, 
 				ticket := &reservationTicket{remaining: need}
 				resume := e.resume
 				go func() {
-					work, cancel := context.WithTimeout(context.Background(), 160*time.Second)
+					work, cancel := context.WithTimeout(context.Background(), 360*time.Second)
 					defer cancel()
 					work = context.WithValue(work, backgroundKey{}, bg)
 					work = context.WithValue(work, nextDemandKey{}, nextDemand(ctx))

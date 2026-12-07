@@ -355,3 +355,41 @@ test('standby resumes a manifest aborted before parsing without replacing its vi
  await expect(page.getByText('下一集已就绪',{exact:false})).toBeVisible({timeout:10000});
  expect(await page.locator('.playback-slot[data-episode="2"] video').evaluate(v=>v===(window as any).__manifestVideo)).toBe(true);
 });
+
+test('HEVC Main fMP4 decodes through the production Hls light player',async({page})=>{
+ let chosen='';
+ await page.route('**/api/inspect*',r=>{chosen=new URL(r.request().url()).searchParams.get('codec')||'';return r.fulfill({json:{state:'media_ready',outputCodec:'hevc',mediaUrl:'/api/media/hevc-real/index.m3u8',durationSeconds:24,notes:[]}})});
+ await page.route('**/api/media/hevc-real/*',async r=>{const name=new URL(r.request().url()).pathname.split('/').pop()!;await r.fulfill({body:await readFile('/tmp/hongguo-hevc-fixture/'+name),contentType:name.endsWith('m3u8')?'application/vnd.apple.mpegurl':'video/mp4'})});
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();
+ await expect.poll(()=>chosen).toBe('hevc-main');
+ await expect.poll(()=>page.locator('.playback-slot.is-active video').evaluate((v:HTMLVideoElement)=>v.currentTime),{timeout:15000}).toBeGreaterThan(0);
+ expect(await page.locator('.playback-slot.is-active video').evaluate((v:HTMLVideoElement)=>v.videoWidth)).toBe(360);
+});
+
+test('failed HEVC decoding falls back once to compatible HLS without MP4 work',async({page})=>{
+ const policies:string[]=[];
+ await page.route('**/api/inspect*',r=>{const q=new URL(r.request().url()).searchParams;policies.push(`${q.get('codec')}:${q.get('delivery')||'hls'}`);const hevc=q.get('codec')==='hevc-main';return r.fulfill({json:{state:'media_ready',outputCodec:hevc?'hevc':'h264',mediaUrl:`/api/media/${hevc?'hevc-bad':'h264-good'}/index.m3u8`,durationSeconds:24,notes:[]}})});
+ await page.route('**/api/media/hevc-bad/*',r=>r.fulfill({status:404}));
+ await page.route('**/api/media/h264-good/*',async r=>{const name=new URL(r.request().url()).pathname.split('/').pop()!;await r.fulfill({body:await readFile('/tmp/hongguo-hls-fixture/'+name),contentType:name.endsWith('m3u8')?'application/vnd.apple.mpegurl':'video/mp4'})});
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();
+ await expect.poll(()=>page.locator('.playback-slot.is-active video').evaluate((v:HTMLVideoElement)=>v.currentTime),{timeout:18000}).toBeGreaterThan(0);
+ expect(policies[0]).toBe('hevc-main:hls');expect(policies.filter(p=>p==='hevc-main:hls')).toHaveLength(1);expect(policies).toContain('h264:hls');expect(policies.some(p=>p.endsWith(':mp4'))).toBe(false);
+});
+
+test('queue errors do not request a second delivery pipeline',async({page})=>{
+ const requests:string[]=[];
+ await page.route('**/api/inspect*',r=>{requests.push(r.request().url());return r.fulfill({contentType:'application/x-ndjson',body:JSON.stringify({type:'error',code:'queue_full',error:'视频准备队列已满，请稍后重试'})+'\n'})});
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect(page.getByRole('alert')).toContainText('队列已满');
+ await page.waitForTimeout(300);expect(requests).toHaveLength(1);expect(requests[0]).not.toContain('delivery=mp4');
+});
+
+test('native HEVC decoder error preserves position and recovers only once',async({page})=>{
+ const policies:string[]=[];
+ await page.route('**/api/inspect*',r=>{const q=new URL(r.request().url()).searchParams;policies.push(`${q.get('codec')}:${q.get('delivery')||'hls'}`);return r.fulfill({json:{state:'media_ready',outputCodec:q.get('codec')==='hevc-main'?'hevc':'h264',mediaUrl:`/api/media/native-${q.get('codec')}/index.m3u8`,durationSeconds:24,notes:[]}})});
+ await page.route('**/api/media/native-*/*',async r=>{const u=new URL(r.request().url()),name=u.pathname.split('/').pop()!,dir=u.pathname.includes('hevc-main')?'hongguo-hevc-fixture':'hongguo-hls-fixture';await r.fulfill({body:await readFile(`/tmp/${dir}/${name}`),contentType:name.endsWith('m3u8')?'application/vnd.apple.mpegurl':'video/mp4'})});
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();
+ const video=page.locator('.playback-slot.is-active video');await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
+ await video.evaluate((v:HTMLVideoElement)=>{v.currentTime=7;v.dispatchEvent(new Event('error'));v.dispatchEvent(new Event('error'))});
+ await expect.poll(()=>policies.includes('h264:hls')).toBe(true);await expect.poll(()=>page.locator('.playback-slot.is-active video').evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(6.5);
+ expect(policies.filter(p=>p==='hevc-main:hls')).toHaveLength(1);expect(policies.some(p=>p.endsWith(':mp4'))).toBe(false);
+});

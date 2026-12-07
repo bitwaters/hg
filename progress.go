@@ -8,10 +8,12 @@ import (
 )
 
 type preparationProgress struct {
-	Media      *inspection `json:"media,omitempty"`
-	Stage      string      `json:"stage"`
-	Downloaded int64       `json:"downloadedBytes,omitempty"`
-	Total      int64       `json:"totalBytes,omitempty"`
+	QueuePosition        int         `json:"queuePosition,omitempty"`
+	EstimatedWaitSeconds int         `json:"estimatedWaitSeconds,omitempty"`
+	Media                *inspection `json:"media,omitempty"`
+	Stage                string      `json:"stage"`
+	Downloaded           int64       `json:"downloadedBytes,omitempty"`
+	Total                int64       `json:"totalBytes,omitempty"`
 }
 type progressContextKey struct{}
 type progressCallback func(preparationProgress)
@@ -54,7 +56,8 @@ func (a *adapter) streamInspection(w http.ResponseWriter, r *http.Request, input
 	result, err := a.inspectGuestContext(ctx, input, number)
 	if err != nil {
 		_, message := guestError(err)
-		send(map[string]string{"type": "error", "error": message})
+		code, _ := guestError(err)
+		send(map[string]string{"type": "error", "code": code, "error": message})
 		return
 	}
 	send(struct {

@@ -22,7 +22,7 @@ function PreparationState({ progress, elapsed, episode }: { progress: Preparatio
   const total = progress.totalBytes || 0, downloaded = progress.downloadedBytes || 0;
   const percentage = total > 0 ? Math.min(100, Math.floor(downloaded / total * 100)) : null;
   return <><span className="spinner" /><p className="preparation-episode">第 {episode} 集</p><h2>{elapsed>=8?'正在准备这集视频':'准备播放…'}</h2>
-    <p className="preparation-hint">{elapsed>=8?'首次准备可能稍久，完成后会自动播放。':'即将进入故事'}</p>
+    <p className="preparation-hint">{elapsed>=3&&progress.queuePosition?`正在排队，第 ${progress.queuePosition} 位${progress.estimatedWaitSeconds?`，预计约 ${progress.estimatedWaitSeconds} 秒`:''}`:elapsed>=8?'首次准备可能稍久，完成后会自动播放。':'即将进入故事'}</p>
     <details className="preparation-details"><summary>查看准备进度</summary><h3>{preparationLabels[progress.stage] || '正在准备视频'}</h3>
     <ol className="preparation-steps" aria-label="视频准备阶段">{visibleSteps.map((step, i) => <li key={step.stage} className={index === i ? 'current' : index > i || progress.stage === 'ready' ? 'complete' : ''}>{index > i || progress.stage === 'ready' ? <Icon name="check" size={14} /> : <span className="step-dot" />}{step.label}</li>)}</ol>
     {progress.stage === 'downloading' && <div className="download-feedback">{percentage !== null && <progress max={100} value={percentage} aria-label="视频下载进度" />}<span>{percentage !== null ? `${percentage}% · ` : ''}{downloaded > 0 ? `${(downloaded / 1048576).toFixed(1)} MB` : '正在连接视频服务'}{total > 0 ? ` / ${(total / 1048576).toFixed(1)} MB` : ''}</span></div>}

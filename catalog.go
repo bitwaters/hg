@@ -130,7 +130,11 @@ func validCatalogQuery(q, cursor, category string) bool {
 }
 func apiError(w http.ResponseWriter, err error) {
 	code, msg := guestError(err)
-	writeJSON(w, http.StatusBadGateway, map[string]string{"code": code, "error": msg})
+	status := http.StatusBadGateway
+	if capacityFailure(err) {
+		status = http.StatusTooManyRequests
+	}
+	writeJSON(w, status, map[string]string{"code": code, "error": msg})
 }
 func (a *adapter) serveCatalog(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -172,7 +176,8 @@ func (a *adapter) serveCatalog(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	client, err := a.guestClient()
+	client, releaseGuest, err := a.acquireGuest(ctx)
+	defer releaseGuest()
 	if err != nil {
 		apiError(w, err)
 		return
@@ -279,7 +284,8 @@ func (a *adapter) serveSeries(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	client, err := a.guestClient()
+	client, releaseGuest, err := a.acquireGuest(ctx)
+	defer releaseGuest()
 	if err != nil {
 		apiError(w, err)
 		return

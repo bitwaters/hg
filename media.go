@@ -91,35 +91,23 @@ func (a *adapter) prepareMP4(ctx context.Context, pb *model.Playback) (string, e
 	}
 	m.Lock()
 	existing := lookup()
-	m.Unlock()
 	if existing != "" {
-		return existing, nil
-	}
-	if hlsPath == "" {
-		var releaseInput func()
-		input, releaseInput, err = a.sharedInput(ctx, asset, "", stream.URL)
-		if err != nil {
-			return "", err
-		}
-		defer releaseInput()
-	}
-	m.Lock()
-	if existing = lookup(); existing != "" {
 		m.Unlock()
 		return existing, nil
 	}
 	reservation := mediaReservation(pb, stream)
-	if !m.entryAdmissionLocked(ctx, 0, reservation, false) {
-		m.Unlock()
-		return "", errors.New("视频缓存空间不足")
-	}
 	token := randomToken()
 	dir := filepath.Join(m.dir, token)
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		m.Unlock()
 		return "", err
 	}
-	e := &cachedMedia{owner: a, token: token, path: dir, size: reservation, used: time.Now(), active: true, done: make(chan struct{}), pin: time.Now().Add(90 * time.Second)}
+	e := &cachedMedia{owner: a, token: token, path: dir, used: time.Now(), active: true, done: make(chan struct{}), pin: time.Now().Add(90 * time.Second)}
+	if err = m.enqueueMediaLocked(e); err != nil {
+		m.Unlock()
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
 	e.record = &packageRecord{Owner: a.profileID, Key: fmt.Sprintf("%s/%d/%s/mp4", identity.Series, identity.Episode, q), Asset: asset + "/mp4", Used: e.used, Result: inspection{SeriesID: identity.Series, CurrentEpisode: identity.Episode, MediaURL: "/api/media/" + token, MediaType: "mp4", DurationSeconds: pb.DurationSeconds, Quality: q, Qualities: choices, Fallback: fallback, State: "media_ready", Notes: []string{}}}
 	work, cancel := context.WithCancel(ctx)
 	e.cancel = cancel
@@ -134,6 +122,7 @@ func (a *adapter) prepareMP4(ctx context.Context, pb *model.Playback) (string, e
 		size := packageSize(dir)
 		m.Lock()
 		e.active = false
+		e.queued = false
 		e.size = size
 		if success {
 			e.record.Complete = true
@@ -145,6 +134,14 @@ func (a *adapter) prepareMP4(ctx context.Context, pb *model.Playback) (string, e
 		close(e.done)
 		m.Unlock()
 	}()
+	if hlsPath == "" {
+		var releaseInput func()
+		input, releaseInput, err = a.sharedInput(ctx, asset, "", stream.URL)
+		if err != nil {
+			return "", err
+		}
+		defer releaseInput()
+	}
 	source := filepath.Join(hlsPath, "index.m3u8")
 	copyTracks := hlsPath != ""
 	var key string
@@ -168,6 +165,19 @@ func (a *adapter) prepareMP4(ctx context.Context, pb *model.Playback) (string, e
 		return "", err
 	}
 	defer release()
+	m.Lock()
+	admissionErr := m.beginProductionLocked(work, e, reservation)
+	if admissionErr == nil {
+		if copyTracks {
+			m.metrics.RemuxStarts++
+		} else {
+			m.metrics.TranscodeStarts++
+		}
+	}
+	m.Unlock()
+	if admissionErr != nil {
+		return "", admissionErr
+	}
 	out := filepath.Join(dir, "output.mp4")
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-protocol_whitelist", "file,http,tcp,crypto"}
 	if key != "" {

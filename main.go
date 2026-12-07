@@ -144,6 +144,7 @@ func newHandler(a *adapter, port int) http.Handler {
 					return
 				}
 			}
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(390 * time.Second))
 			if strings.Contains(r.Header.Get("Accept"), "application/x-ndjson") {
 				a.streamInspection(w, r, input, n)
 				return
@@ -151,6 +152,11 @@ func newHandler(a *adapter, port int) http.Handler {
 			result, err = a.inspectGuestContext(playbackRequestContext(r), input, n)
 		}
 		if err != nil {
+			if capacityFailure(err) {
+				code, msg := guestError(err)
+				writeJSON(w, 429, map[string]string{"error": msg, "code": code})
+				return
+			}
 			writeJSON(w, 502, map[string]string{"error": err.Error(), "code": "upstream_error"})
 			return
 		}

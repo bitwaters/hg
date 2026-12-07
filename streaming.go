@@ -19,6 +19,7 @@ type mediaIdentity struct {
 	Episode int
 }
 type packageRecord struct {
+	Popular       bool       `json:"popular,omitempty"`
 	Owner         string     `json:"owner"`
 	Key           string     `json:"key"`
 	Complete      bool       `json:"complete"`
@@ -56,15 +57,7 @@ func writePackage(dir string, r packageRecord) error {
 }
 func (a *adapter) prepareMedia(ctx context.Context, pb *model.Playback) (string, error) {
 	if !mp4Delivery(ctx) && a.profileID != "" && os.Getenv("HONGGUO_STREAMING") != "0" {
-		if url, e := a.prepareStream(ctx, pb); e == nil {
-			return url, nil
-		} else if expected, _ := ctx.Value(expectedAssetKey{}).(string); expected != "" {
-			return "", e
-		} else if prefixSeconds(ctx) > 0 {
-			return "", e
-		} else if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
+		return a.prepareStream(ctx, pb)
 	}
 	m := a.mediaCoordinator()
 	m.Lock()

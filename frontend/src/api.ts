@@ -1,3 +1,4 @@
+import {playbackCodec} from './codec-capability.ts';
 let profileReady: Promise<void> | undefined;
 export function ensureProfile(): Promise<void> {
   if(!profileReady){
@@ -56,6 +57,7 @@ export async function readPreparation(response: Response, signal: AbortSignal, o
 }
 export async function preparePlayback(url: string, signal: AbortSignal, onProgress: (p: PreparationProgress) => void): Promise<Playback> {
   await ensureProfile();
-  const response = await fetch(url, { signal, headers: { Accept: 'application/x-ndjson' } });
+  const codec=await playbackCodec();
+  const response = await fetch(`${url}&codec=${url.includes('delivery=mp4')?'h264':codec}`, { signal, headers: { Accept: 'application/x-ndjson' } });
   return readPreparation(response, signal, onProgress);
 }

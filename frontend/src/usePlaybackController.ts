@@ -1,3 +1,4 @@
+import {disableHEVC} from './codec-capability';
 import { useEffect, useRef, useState } from 'react';
 import Artplayer from 'artplayer';
 import {PlaybackSession} from './playback-session';
@@ -17,6 +18,7 @@ export function usePlaybackController({ initial, initialEpisode, library, update
  const [media,setMedia]=useState(''),[mediaEpisode,setMediaEpisode]=useState(0),[loadVersion,setLoadVersion]=useState(0);
  const [quality,setQuality]=useState(library.quality||'best'),[qualities,setQualities]=useState<string[]>([]),[actualQuality,setActualQuality]=useState(''),[qualityNotice,setQualityNotice]=useState('');
  const [preloadStatus,setPreloadStatus]=useState(''),[preloadEnabled,setPreloadEnabled]=useState(library.preload!==false);
+ const hevcURLs=useRef(new Set<string>());
  const [error,setError]=useState(''),[preparing,setPreparing]=useState(false),[progress,setProgress]=useState<PreparationProgress>({stage:'queued'}),[elapsed,setElapsed]=useState(0),[retry,setRetry]=useState(0),[detailRetry,setDetailRetry]=useState(0),[status,setStatus]=useState('正在读取剧集信息…'),[page,setPage]=useState(Math.floor((initialEpisode-1)/40));
  const container=useRef<HTMLDivElement>(null),artRef=useRef<Artplayer|null>(null),activeSlot=useRef<PlayerSlot|null>(null),retiringSlot=useRef<PlayerSlot|null>(null),adoptSlot=useRef<PlayerSlot|null>(null),prefetch=useRef<NextJob|null>(null);
  const leaseID=useRef(warmSessionID()),session=useRef<PlaybackSession|null>(null),serverSafety=useRef(new Map<string,boolean>()),durationRef=useRef(0),requestID=useRef(0),failed=useRef(false),fallback=useRef(false),saveRef=useRef<()=>void>(()=>{}),estimate=useRef(45),samples=useRef<number[]>([]);
@@ -76,6 +78,7 @@ export function usePlaybackController({ initial, initialEpisode, library, update
   const accept=(result:Playback,preview=false)=>{
    if(c.signal.aborted||current!==requestID.current||!result.mediaUrl)return;
    serverSafety.current.set(result.mediaUrl,prepared?prepared.serverSafe!==false:result.startupSafe!==false);
+   if(result.outputCodec==='hevc')hevcURLs.current.add(result.mediaUrl);
    if(acceptedURL===result.mediaUrl)return;acceptedURL=result.mediaUrl;
    const old=activeSlot.current?.video;
    if(old&&oldEpisode===episode&&!switchPosition.current)switchPosition.current={episode,seconds:old.currentTime,paused:old.paused};
@@ -108,6 +111,7 @@ export function usePlaybackController({ initial, initialEpisode, library, update
  useEffect(()=>{closed.current=false;return()=>{closed.current=true;const job=prefetch.current;prefetch.current=null;void renewSession(true).catch(()=>{});job?.controller.abort();for(const slot of new Set([activeSlot.current,retiringSlot.current,adoptSlot.current,job?.slot]))slot?.stop()}},[]);
  useEffect(()=>{
   if(!media||mediaEpisode!==episode||!container.current)return;
+  let recovering=false;
   let old=activeSlot.current;
   if(retiringSlot.current&&retiringSlot.current!==old){old?.stop();old=retiringSlot.current;activeSlot.current=old;retiringSlot.current=null}
   const wasPaused=switchPosition.current?.episode===episode&&switchPosition.current.paused;
@@ -152,9 +156,10 @@ export function usePlaybackController({ initial, initialEpisode, library, update
    const controller=new AbortController(),task:NextJob={key:`${initial.id}/${next.number}/${quality}`,controller};prefetch.current=task;setPreloadStatus('正在准备下一集');
    const attachNext=(result:Playback)=>{
     if(controller.signal.aborted||prefetch.current!==task||!result.mediaUrl)return;
+    if(result.outputCodec==='hevc')hevcURLs.current.add(result.mediaUrl);
     task.serverSafe=result.startupSafe!==false;serverSafety.current.set(result.mediaUrl,task.serverSafe);task.result=result;
     if(!task.slot&&canStandby(result.mediaUrl)){
-     task.slot=new PlayerSlot(container.current!,result.mediaUrl,true,message=>{if(prefetch.current===task){cancelPrefetch();failures.current++;retryAt.current=Date.now()+Math.min(30000,1000*2**failures.current);setPreloadStatus(`下一集准备中断：${message}`)}});
+     task.slot=new PlayerSlot(container.current!,result.mediaUrl,true,message=>{if(prefetch.current===task){if(result.outputCodec==='hevc')disableHEVC();cancelPrefetch();failures.current++;retryAt.current=Date.now()+Math.min(30000,1000*2**failures.current);setPreloadStatus(`下一集准备中断：${message}`)}});
      task.slot.host.dataset.episode=String(next.number);
      if(bufferAhead(video)/video.playbackRate<preloadResumeTarget(video.playbackRate)&&bufferAhead(video)+.2<Math.max(0,(durationRef.current||video.duration)-video.currentTime))task.slot.stream.setLoading(false);
     }
@@ -168,9 +173,9 @@ export function usePlaybackController({ initial, initialEpisode, library, update
   const timeupdate=()=>{if(Date.now()-lastSave>5000&&!video.ended){lastSave=Date.now();save()}updateNext()};
   const ended=()=>{save(true);setStatus('本集已看完');const n=nextEpisode(detailRef.current?.episodes||[],episode);if(libraryRef.current.autoplay&&n){setEpisode(n.number);setPage(Math.floor((n.number-1)/40))}};
   const mediaError=()=>{video.pause();failed.current=true;setError('视频加载失败，请重新准备这一集。');setStatus('视频加载失败')};
-  slot.onError=message=>{if(disposed)return;if(media.endsWith('.m3u8')&&!fallback.current){fallback.current=true;reportPlayback('mp4-fallback');switchPosition.current={episode,seconds:video.currentTime,paused:false};cancelPrefetch();video.pause();setStatus('正在准备备用播放方式…');setRetry(n=>n+1);return}mediaError();setError(message)};
+  slot.onError=message=>{if(disposed||recovering)return;if(/HTTP (429|503|507)/.test(message)){mediaError();setError('服务器正在排队或空间不足，请稍后重试。');return}if(hevcURLs.current.has(media)){recovering=true;disableHEVC();hevcURLs.current.delete(media);reportPlayback('codec-fallback');switchPosition.current={episode,seconds:video.currentTime,paused:presented&&video.paused};cancelPrefetch();video.pause();setStatus('正在切换兼容播放…');setRetry(n=>n+1);return}if(media.endsWith('.m3u8')&&!fallback.current){recovering=true;fallback.current=true;reportPlayback('mp4-fallback');switchPosition.current={episode,seconds:video.currentTime,paused:false};cancelPrefetch();video.pause();setStatus('正在准备备用播放方式…');setRetry(n=>n+1);return}mediaError();setError(message)};
   const ratechange=()=>updateRef.current(state=>({...state,speed:video.playbackRate})),unload=()=>save(video.ended);
-  const events={loadedmetadata:metadata,playing,pause,waiting,seeking:()=>{stableAt=0;prefetch.current?.slot?.stream.setLoading(false)},seeked:()=>{if(!video.paused)stableAt=performance.now()},progress:bufferedStart,canplay:bufferedStart,loadeddata:()=>{if(wasPaused)reveal();else firstFrame()},timeupdate,ratechange,ended,error:mediaError};
+  const events={loadedmetadata:metadata,playing,pause,waiting,seeking:()=>{stableAt=0;prefetch.current?.slot?.stream.setLoading(false)},seeked:()=>{if(!video.paused)stableAt=performance.now()},progress:bufferedStart,canplay:bufferedStart,loadeddata:()=>{if(wasPaused)reveal();else firstFrame()},timeupdate,ratechange,ended,error:()=>{if(hevcURLs.current.has(media))slot.onError('视频解码失败');else if(!recovering)mediaError()}};
   for(const [name,fn] of Object.entries(events))video.addEventListener(name,fn);window.addEventListener('pagehide',unload);
   const tick=setInterval(updateNext,500);
   if(video.readyState>=1)metadata();

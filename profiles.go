@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -81,9 +82,9 @@ func (a *adapter) profileRequest(w http.ResponseWriter, r *http.Request, port in
 		p = nil
 	}
 	if p == nil {
-		if len(reg.entries) >= 32 {
+		if len(reg.entries) >= profileCapacity() {
 			reg.Unlock()
-			writeJSON(w, 429, map[string]string{"error": "浏览器档案已达32个上限，请先清理闲置档案。"})
+			writeJSON(w, 429, map[string]string{"code": "profile_full", "error": fmt.Sprintf("浏览器档案已达%d个上限，请先清理闲置档案。", profileCapacity())})
 			return
 		}
 		id = randomToken()
@@ -110,6 +111,8 @@ func (a *adapter) profileRequest(w http.ResponseWriter, r *http.Request, port in
 	}
 	if p.Adapter == nil {
 		p.Adapter = newAdapter()
+		a.sdkPoolOnce.Do(func() { a.sdkPool = &runtimePool{entries: map[*adapter]*sdkRuntime{}} })
+		p.Adapter.sdkPool = a.sdkPool
 		p.Adapter.profileID = id
 		p.Adapter.profilePath = filepath.Join(dir, "device.json")
 		p.Adapter.coordinator = a.mediaCoordinator()

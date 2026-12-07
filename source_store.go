@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -20,7 +21,7 @@ type sourceEntry struct {
 }
 
 func sourceID(asset string) string {
-	sum := sha256.Sum256([]byte(baseAsset(asset)))
+	sum := sha256.Sum256([]byte(strings.TrimSuffix(baseAsset(asset), "/hevc-main-v1")))
 	return hex.EncodeToString(sum[:20])
 }
 
@@ -158,6 +159,10 @@ func (m *mediaCoordinator) acquireConversion(ctx context.Context, key string) (f
 	}
 	e := m.conversions[key]
 	if e == nil {
+		if len(m.conversions) >= waitingCapacity()+2 {
+			m.Unlock()
+			return nil, &capacityError{"queue_full", "视频准备队列已满，请稍后重试"}
+		}
 		e = &sourceEntry{gate: make(chan struct{}, 1)}
 		m.conversions[key] = e
 	}

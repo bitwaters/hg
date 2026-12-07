@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 func signalReadable(e *cachedMedia) {
@@ -27,8 +28,15 @@ func (a *adapter) waitStream(ctx context.Context, e *cachedMedia) (string, error
 	if complete {
 		return url, nil
 	}
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		select {
+		case <-ticker.C:
+			m.Lock()
+			p := m.queueProgressLocked(e)
+			m.Unlock()
+			reportDownload(ctx, p)
 		case <-readable:
 			m.Lock()
 			preview := *playbackTicket(&e.record.Result)
@@ -46,7 +54,7 @@ func (a *adapter) waitStream(ctx context.Context, e *cachedMedia) (string, error
 			complete = e.record.Complete
 			m.Unlock()
 			if err != nil {
-				return "", errors.New("渐进准备失败")
+				return "", err
 			}
 			if complete || validFirstSegment(e.path) {
 				return url, nil
@@ -75,6 +83,7 @@ func (a *adapter) playbackStatus(r *inspection) *inspection {
 			default:
 			}
 		}
+		result.OutputCodec = e.record.Result.OutputCodec
 		result.StartupSafe = &safe
 		result.ProductionComplete = e.record.Complete
 		result.ProducedSeconds = e.produced

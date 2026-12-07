@@ -140,7 +140,7 @@ func (m *mediaCoordinator) ensureIntentLocked(a *adapter, watch, page string, n 
 		m.watching = map[string]*watchSession{}
 	}
 	key := a.profileID + "/" + watch
-	if m.watching[key] != nil || len(m.watching) >= 64 {
+	if m.watching[key] != nil || len(m.watching) >= sessionCapacity() {
 		return
 	}
 	if v := m.sessionVersions[key]; v.version > 0 && time.Now().Before(v.until) {
@@ -180,7 +180,8 @@ func (m *mediaCoordinator) reconcileDemandsLocked() {
 		if e.managed {
 			e.abandoned = true
 			e.cancel()
-		} else if e.background && m.hasWatchLocked() {
+		} else if e.background && m.foregroundWorkLocked() {
+			e.abandoned = true
 			e.cancel()
 		}
 	}
@@ -254,12 +255,12 @@ func (a *adapter) serveSession(w http.ResponseWriter, r *http.Request, unified b
 		writeJSON(w, 200, map[string]any{"ok": true, "stale": true})
 		return
 	}
-	if !in.Release && previous == nil && len(m.watching) >= 64 {
+	if !in.Release && previous == nil && len(m.watching) >= sessionCapacity() {
 		m.Unlock()
-		writeJSON(w, 429, map[string]string{"error": "观看会话已满"})
+		writeJSON(w, 429, map[string]string{"code": "session_full", "error": "观看会话已满"})
 		return
 	}
-	if unified && version.version == 0 && len(m.sessionVersions) >= 128 {
+	if unified && version.version == 0 && len(m.sessionVersions) >= sessionCapacity()*2 {
 		m.Unlock()
 		writeJSON(w, 429, map[string]string{"error": "会话版本记录已满"})
 		return

@@ -31,11 +31,16 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 		return "", errors.New("未找到FFmpeg")
 	}
 	q, choices, fallback := playbackChoices(pb, requestedQuality(ctx))
-	key := fmt.Sprintf("%s/%d/%s", identity.Series, identity.Episode, q)
+	cacheQ := q
+	if hevcDelivery(ctx) {
+		cacheQ += "~hevc"
+	}
+	key := fmt.Sprintf("%s/%d/%s", identity.Series, identity.Episode, cacheQ)
 	asset := canonicalMediaKey(pb.VideoID, pb.EpisodeID, q, stream.Codec)
 	if pb.VideoID == "" && pb.EpisodeID == "" {
 		asset = canonicalMediaKey(identity.Series+fmt.Sprint(identity.Episode), "", q, stream.Codec)
 	}
+	asset = deliveryAsset(ctx, asset)
 	if expected, _ := ctx.Value(expectedAssetKey{}).(string); expected != "" && expected != asset {
 		return "", errors.New("官方媒体身份已变化，请重新准备")
 	}
@@ -93,6 +98,9 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 				e.wantFull = true
 			}
 			if e.record.Complete || e.active || prefixSeconds(ctx) > 0 {
+				if !bg && e.record.Complete {
+					m.metrics.CompleteCacheHits++
+				}
 				m.Unlock()
 				return a.waitStream(ctx, e)
 			}
@@ -142,15 +150,18 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 		return a.resumeOfficial(work, identity, asset, entry.record.Result.MediaURL, q)
 	}
 
-	m.grantLocked(entry, a)
 	entry.record.Asset = asset
 	entry.pin = time.Now().Add(90 * time.Second)
-	reservation := mediaReservation(pb, stream)
-	if !m.entryAdmissionLocked(ctx, entry.size, reservation, false) {
+	if err = m.enqueueMediaLocked(entry); err != nil {
+		if entry.size == 0 {
+			delete(m.files, entry.token)
+			_ = os.RemoveAll(entry.path)
+		}
 		m.Unlock()
-		return "", errors.New("单集生产空间不足")
+		return "", err
 	}
-	entry.size = reservation
+	m.grantLocked(entry, a)
+	entry.record.Popular = entry.record.Popular || popularDelivery(ctx)
 	m.transferReservationLocked(ctx)
 	entry.active = true
 	entry.abandoned = false
@@ -164,7 +175,7 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 	if !entry.background {
 		m.markDemandLocked(entry, a)
 	}
-	entry.requestKey = fmt.Sprintf("%s/%s/%d/%s", a.profileID, officialOrigin+"/player/"+identity.Series, identity.Episode, requestedQuality(ctx))
+	entry.requestKey = fmt.Sprintf("%s/%s/%d/%s", a.profileID, officialOrigin+"/player/"+identity.Series, identity.Episode, playbackCacheQuality(ctx))
 	if job := m.jobs[entry.requestKey+"/prefix"]; job != nil && !job.bg {
 		entry.wantFull = true
 		entry.background = false
@@ -176,7 +187,7 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 	}
 	entry.streamErr = nil
 	entry.pin = time.Now().Add(90 * time.Second)
-	producer, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	producer, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	entry.cancel = cancel
 	entry.done = make(chan struct{})
 	done := entry.done
@@ -298,12 +309,16 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		_ = os.RemoveAll(stage)
 		m.Lock()
 		entry.active = false
+		entry.queued = false
 		if entry.abandoned && validFirstSegment(entry.path) && !complete {
 			prefixReady = true
 			productionErr = nil
 		}
 		entry.streamErr = productionErr
 		if complete {
+			m.metrics.CompletedProductions++
+			m.metrics.ProductionMS += time.Since(start).Milliseconds()
+			m.metrics.ProducedMediaMS += int64(entry.produced * 1000)
 			entry.record.Complete = true
 			entry.record.PrefixSeconds = 0
 			// Shared validated source blocks expire through input maintenance.
@@ -351,16 +366,7 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		return
 	}
 	releaseSource = releaseInput
-	m.Lock()
-	desired := max(entry.size, min(maxPackageBytes, input.size*2+8<<20))
-	extra := desired - entry.size
-	if extra > 0 && !m.admitLocked(extra, entry.background) {
-		m.Unlock()
-		productionErr = errors.New("源文件大小超出可用生产空间")
-		return
-	}
-	entry.size = desired
-	m.Unlock()
+
 	input.observe = func(n int64, reused bool) {
 		m.Lock()
 		if reused {
@@ -383,22 +389,57 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 	}
 	proxy := input.server()
 	defer proxy.Close()
-	copyTracks = probeCopyTracks(ctx, input.dir, proxy.URL, keyHex)
+	probeCtx, probeCancel := context.WithTimeout(ctx, 45*time.Second)
+	probe := probeSource(probeCtx, input.dir, proxy.URL, keyHex)
+	probeErr := probeCtx.Err()
+	probeCancel()
+	if probeErr != nil && probe.Video == "" {
+		productionErr = &capacityError{"source_timeout", "源视频探测超时，请稍后重试"}
+		return
+	}
+	copyTracks = probe.copyAllowed(strings.HasSuffix(entry.record.Asset, "/hevc-main-v1"))
 	for {
+		m.Lock()
+		entry.record.Result.OutputCodec = "h264"
+		if copyTracks {
+			entry.record.Result.OutputCodec = probe.Video
+		}
+		m.Unlock()
 		_ = os.RemoveAll(stage)
 		if productionErr = os.MkdirAll(stage, 0700); productionErr != nil {
 			return
 		}
-		release, acquireErr := m.acquireProcessing(ctx, copyTracks, func() int {
+		queueCtx, queueCancel := context.WithTimeout(ctx, 180*time.Second)
+		release, acquireErr := m.acquireProcessing(queueCtx, copyTracks, func() int {
 			m.Lock()
 			defer m.Unlock()
 			return m.entryPriorityLocked(entry)
 		})
+		queueCancel()
 		if acquireErr != nil {
 			productionErr = acquireErr
+			if ctx.Err() == nil {
+				productionErr = &capacityError{"queue_timeout", "等待视频生产超时，请稍后重试"}
+			}
 			return
 		}
-		runCtx, stop := context.WithCancel(ctx)
+		m.Lock()
+		desired := max(entry.size, max(mediaReservation(pb, stream), min(maxPackageBytes, input.size*2+8<<20)))
+		admissionErr := m.beginProductionLocked(ctx, entry, desired)
+		if admissionErr == nil {
+			if copyTracks {
+				m.metrics.RemuxStarts++
+			} else {
+				m.metrics.TranscodeStarts++
+			}
+		}
+		m.Unlock()
+		if admissionErr != nil {
+			release()
+			productionErr = admissionErr
+			return
+		}
+		runCtx, stop := context.WithTimeout(ctx, 5*time.Minute)
 		args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-protocol_whitelist", "file,http,tcp,crypto", "-rw_timeout", "30000000"}
 		if keyHex != "" {
 			args = append(args, "-decryption_key", keyHex)
@@ -406,6 +447,9 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		args = append(args, "-i", proxy.URL, "-map", "0:v:0", "-map", "0:a:0?")
 		if copyTracks {
 			args = append(args, "-c", "copy")
+			if probe.Video == "hevc" {
+				args = append(args, "-tag:v", "hvc1")
+			}
 		} else {
 			args = append(args, transcodeOptions()...)
 		}
@@ -532,6 +576,7 @@ func readPlaylist(dir string) string {
 func (a *adapter) resumeOfficial(work context.Context, identity mediaIdentity, asset, url, q string) error {
 	work = context.WithValue(work, qualityKey{}, q)
 	work = context.WithValue(work, expectedAssetKey{}, asset)
+	work = context.WithValue(work, codecPolicyKey{}, strings.HasSuffix(asset, "/hevc-main-v1"))
 	var result *inspection
 	var err error
 	if a.prepare != nil {

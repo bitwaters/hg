@@ -206,8 +206,8 @@ func TestWarmPrefixReturnsBeforeContinuationCompletes(t *testing.T) {
 		t.Fatal("continuation not scheduled")
 	}
 	m.Lock()
-	if m.usageLocked() != preparationReservation {
-		t.Fatal("unused reservation double counted", m.usageLocked())
+	if m.usageLocked() != e.size || m.reserved != 0 {
+		t.Fatal("waiting continuation reserved output bytes", m.usageLocked())
 	}
 	m.Unlock()
 }

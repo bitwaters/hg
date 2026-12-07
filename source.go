@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/beilunyang/openhongguo/sdk"
 	"html"
 	"io"
 	"net/http"
@@ -38,6 +37,7 @@ type mediaProbe struct {
 	Error        string `json:"error,omitempty"`
 }
 type inspection struct {
+	OutputCodec        string           `json:"outputCodec,omitempty"`
 	StartupSafe        *bool            `json:"startupSafe,omitempty"`
 	ProductionComplete bool             `json:"productionComplete,omitempty"`
 	ProducedSeconds    float64          `json:"producedSeconds,omitempty"`
@@ -113,9 +113,8 @@ type adapter struct {
 	mediaFiles   map[string]string
 	mediaOrder   []string
 	guestResults map[string]*inspection
-	sdkOnce      sync.Once
-	sdkClient    *sdk.Client
-	sdkError     error
+	sdkPoolOnce  sync.Once
+	sdkPool      *runtimePool
 	catalogMu    sync.Mutex
 	catalogCache map[string]catalogCacheEntry
 }

@@ -37,8 +37,9 @@ func (m *mediaCoordinator) limits() cachePolicy {
 }
 
 type cacheMetrics struct {
-	Evictions, DeletionErrors, Hits, SharedHits, PrefixReady, Promotions, ProductionErrors  int64
-	PrefixConsumed, PrefixExpired, PrefixWasteBytes, InputDownloadedBytes, InputReusedBytes int64
+	RemuxStarts, TranscodeStarts, CompletedProductions, ProductionMS, ProducedMediaMS, QueueWaitMS, QueueStarted, QueueRejected, CompleteCacheHits, PlaybackRequests int64
+	Evictions, DeletionErrors, Hits, SharedHits, PrefixReady, Promotions, ProductionErrors                                                                           int64
+	PrefixConsumed, PrefixExpired, PrefixWasteBytes, InputDownloadedBytes, InputReusedBytes                                                                          int64
 }
 
 func diskAvailable(path string) (int64, error) {
@@ -138,6 +139,7 @@ func (m *mediaCoordinator) markDemandLocked(e *cachedMedia, a *adapter) {
 	e.demand = now
 	e.recentUntil = now.Add(2 * time.Hour)
 	m.metrics.Hits++
+
 	m.persistEntryLocked(e)
 }
 func (m *mediaCoordinator) persistEntryLocked(e *cachedMedia) {
@@ -335,7 +337,7 @@ func (m *mediaCoordinator) backgroundAllowedLocked() bool {
 	if time.Now().Before(m.foregroundUntil) || m.freeLocked() < 4*GB {
 		return false
 	}
-	if m.hasWatchLocked() {
+	if m.unreadyWatchLocked() {
 		return false
 	}
 	active := 0
@@ -348,7 +350,7 @@ func (m *mediaCoordinator) backgroundAllowedLocked() bool {
 		}
 	}
 	for _, j := range m.jobs {
-		if !j.bg {
+		if !j.bg || j.next {
 			return false
 		}
 		if j.bg {
@@ -387,6 +389,17 @@ func (a *adapter) serveCacheStatus(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(405)
 		return
 	}
+	resources := processResources()
+	if a.sdkPool != nil {
+		a.sdkPool.Lock()
+		resources["sdkRuntimes"] = len(a.sdkPool.entries)
+		users := 0
+		for _, r := range a.sdkPool.entries {
+			users += r.users
+		}
+		resources["sdkLeases"] = users
+		a.sdkPool.Unlock()
+	}
 	m := a.mediaCoordinator()
 	m.Lock()
 	defer m.Unlock()
@@ -406,7 +419,40 @@ func (a *adapter) serveCacheStatus(w http.ResponseWriter, r *http.Request) {
 	for _, e := range m.inputs {
 		classes["source"] += e.size
 	}
-	writeJSON(w, 200, map[string]any{"budget": p, "chargedBytes": m.usageLocked(), "reservationBytes": m.reserved, "freeDiskBytes": m.freeLocked(), "items": len(m.files), "classes": classes, "metrics": m.metrics, "firstFrameLatency": m.latencyLocked(), "playbackEvents": m.events, "backgroundBandwidthLimit": 0, "networkConcurrency": 4, "backgroundConcurrency": 2, "transcodeConcurrency": 1, "remuxConcurrency": 1})
+	queued := map[string]int{"current": 0, "next": 0, "background": 0}
+	active := map[string]int{"current": 0, "next": 0, "background": 0}
+	var popularBytes int64
+	for _, e := range m.files {
+		if e.record != nil && e.record.Popular {
+			popularBytes += e.size
+		}
+		if !e.active {
+			continue
+		}
+		role := "current"
+		switch m.entryPriorityLocked(e) {
+		case 1:
+			role = "next"
+		case 2:
+			role = "background"
+		}
+		if e.queued {
+			queued[role]++
+		} else {
+			active[role]++
+		}
+	}
+	var hitRate, productionSpeed, averageWait float64
+	if m.metrics.PlaybackRequests > 0 {
+		hitRate = float64(m.metrics.CompleteCacheHits) / float64(m.metrics.PlaybackRequests)
+	}
+	if m.metrics.ProductionMS > 0 {
+		productionSpeed = float64(m.metrics.ProducedMediaMS) / float64(m.metrics.ProductionMS)
+	}
+	if m.metrics.QueueStarted > 0 {
+		averageWait = float64(m.metrics.QueueWaitMS) / float64(m.metrics.QueueStarted)
+	}
+	writeJSON(w, 200, map[string]any{"resources": resources, "queue": queued, "activeProduction": active, "waitingAssetLimit": waitingCapacity(), "profileLimit": profileCapacity(), "runtimeLimit": runtimeCapacity(), "sessionLimit": sessionCapacity(), "popularBytes": popularBytes, "popularSoftBudget": min(popularBudget, p.Full), "completeHitRate": hitRate, "productionSpeed": productionSpeed, "averageQueueWaitMs": averageWait, "budget": p, "chargedBytes": m.usageLocked(), "reservationBytes": m.reserved, "freeDiskBytes": m.freeLocked(), "items": len(m.files), "classes": classes, "metrics": m.metrics, "firstFrameLatency": m.latencyLocked(), "playbackEvents": m.events, "backgroundBandwidthLimit": 0, "networkConcurrency": 4, "backgroundConcurrency": 2, "transcodeConcurrency": 1, "remuxConcurrency": 1})
 }
 func canonicalMediaKey(video, episode, q, codec string) string {
 	if video == "" {
