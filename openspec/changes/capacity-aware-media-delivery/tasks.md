@@ -8,3 +8,4 @@
 ## 4. Validation and deployment
 - [x] 4.1 Run race, frontend, browser and source playback checks; document limits and results.
 - [ ] 4.2 Commit, push, pull and rebuild on server; verify health and cold/concurrent playback.
+- [ ] 4.3 Validate short HEVC terminal fragments close MSE and recheck cloud continuous playback.

@@ -393,3 +393,20 @@ test('native HEVC decoder error preserves position and recovers only once',async
  await expect.poll(()=>policies.includes('h264:hls')).toBe(true);await expect.poll(()=>page.locator('.playback-slot.is-active video').evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(6.5);
  expect(policies.filter(p=>p==='hevc-main:hls')).toHaveLength(1);expect(policies.some(p=>p.endsWith(':mp4'))).toBe(false);
 });
+
+test('HEVC and AAC terminal timestamps close MSE after progressive EVENT becomes VOD',async({page})=>{
+ test.setTimeout(35000);
+ await page.addInitScript(()=>localStorage.setItem('hongguo.library.v1',JSON.stringify({favorites:[],history:[],speed:2,autoplay:true,preload:true})));
+ let started=0;
+ const playlist=(await readFile('/tmp/hongguo-hevc-tail-fixture/index.m3u8')).toString();
+ await page.route('**/api/inspect*',r=>{const n=new URL(r.request().url()).searchParams.get('episode');return r.fulfill({json:{state:'media_ready',outputCodec:'hevc',mediaUrl:`/api/media/tail-${n}/index.m3u8`,durationSeconds:26,notes:[]}})});
+ await page.route('**/api/media/tail-*/*',async r=>{const name=new URL(r.request().url()).pathname.split('/').pop()!;
+  if(name==='index.m3u8'){started||=Date.now();const chunks=playlist.split('#EXTINF:');const body=Date.now()-started<4000?chunks[0].replace('PLAYLIST-TYPE:VOD','PLAYLIST-TYPE:EVENT')+chunks.slice(1,4).map(c=>'#EXTINF:'+c.replace('#EXT-X-ENDLIST','')).join(''):playlist;return r.fulfill({body,contentType:'application/vnd.apple.mpegurl'})}
+  return r.fulfill({body:await readFile('/tmp/hongguo-hevc-tail-fixture/'+name),contentType:'video/mp4'});
+ });
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();
+ const first=page.locator('.playback-slot[data-episode="1"] video');await first.waitFor();await first.evaluate(v=>v.addEventListener('ended',()=>{(window as any).__tailEnded=true},{once:true}));
+ await expect.poll(()=>first.evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
+ await expect.poll(()=>page.evaluate(()=>(window as any).__tailEnded),{timeout:25000}).toBe(true);
+ await expect.poll(()=>page.locator('.playback-slot[data-episode="2"].is-active video').evaluate((v:HTMLVideoElement)=>v.currentTime),{timeout:5000}).toBeGreaterThan(0);
+});

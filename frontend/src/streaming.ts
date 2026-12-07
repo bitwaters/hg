@@ -10,7 +10,9 @@ export function attachStream(video:HTMLVideoElement,url:string,onError:(message:
  let hls:Hls|undefined,dead=false,loading=true,budgetBlocked=false,lastFlush=0,manifestReady=false;
  const budget=new FragmentBudget();let budgetTimer:ReturnType<typeof setInterval>|undefined;
  let recoveryTimer:ReturnType<typeof setTimeout>|undefined;
- const dispose=(()=>{dead=true;clearTimeout(recoveryTimer);clearInterval(budgetTimer);hls?.destroy();video.removeAttribute("src");video.load()}) as StreamControl;
+ let eofTimer:ReturnType<typeof setTimeout>|undefined,eof=false,lastBufferedSN=-1;
+ let terminal:{live:boolean;endSN:number;edge:number}|undefined;
+ const dispose=(()=>{dead=true;clearTimeout(recoveryTimer);clearTimeout(eofTimer);clearInterval(budgetTimer);hls?.destroy();video.removeAttribute("src");video.load()}) as StreamControl;
  dispose.controllable=canStandby(url);
  // stopLoad also aborts an in-flight initial manifest. startLoad alone cannot
  // recover that state: no levels exist yet. Re-fetch it when demand resumes.
@@ -30,7 +32,19 @@ export function attachStream(video:HTMLVideoElement,url:string,onError:(message:
   if(budgetBlocked&&bytes<limit*.8){budgetBlocked=false;if(loading)resume()}
  };
  hls.on(Hls.Events.MANIFEST_PARSED,()=>{manifestReady=true;if(loading&&!budgetBlocked)resume();else hls?.stopLoad()});
- hls.on(Hls.Events.FRAG_BUFFERED,(_,data)=>{const f=data.frag;budget.add(`${f.type}:${f.level}:${f.sn}`,f.start,f.start+f.duration,f.stats.total);enforceBudget()});
+ // The final muxed fragment can be classified as partial when AAC and HEVC
+ // end timestamps differ slightly. Close MSE after all terminal appends drain,
+ // so the decoder releases its last reordered frames and emits native ended.
+ const closeTerminal=()=>{
+  if(dead||eof||!hls||!terminal||terminal.live||lastBufferedSN!==terminal.endSN||!video.buffered.length)return;
+  const end=video.buffered.end(video.buffered.length-1);
+  if(end+.25<terminal.edge)return;
+  clearTimeout(eofTimer);eofTimer=setTimeout(()=>{if(!dead&&!eof&&hls&&terminal&&!terminal.live&&lastBufferedSN===terminal.endSN)hls.trigger(Hls.Events.BUFFER_EOS,{type:null})},250);
+ };
+ hls.on(Hls.Events.LEVEL_UPDATED,(_,data)=>{terminal=data.details;closeTerminal()});
+ hls.on(Hls.Events.BUFFER_APPENDING,()=>{if(eof){eof=false;lastBufferedSN=-1;delete video.dataset.bufferedToEnd}});
+ hls.on(Hls.Events.BUFFERED_TO_END,()=>{eof=true;video.dataset.bufferedToEnd='true';clearTimeout(eofTimer)});
+ hls.on(Hls.Events.FRAG_BUFFERED,(_,data)=>{const f=data.frag;if(f.type==='main'&&typeof f.sn==='number')lastBufferedSN=f.sn;budget.add(`${f.type}:${f.level}:${f.sn}`,f.start,f.start+f.duration,f.stats.total);enforceBudget();closeTerminal()});
  hls.on(Hls.Events.BUFFER_FLUSHED,enforceBudget);
  budgetTimer=setInterval(enforceBudget,500);
  let networkRetries=0,mediaRetries=0;
