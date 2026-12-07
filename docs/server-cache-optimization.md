@@ -1,3 +1,5 @@
+> 本文记录此前方案。当前有效的观看优先调度、双槽连播和缓存预算见 [watch-session-playback.md](watch-session-playback.md)。
+
 # 服务器缓存优化
 
 面向 2C4G、1Gbps 带宽、50GiB 系统盘中可分配30GiB的个人部署。后台不设字节速率限制，视频默认选择实际最高可用画质。用户已经手动保存的清晰度继续保留，也可在 ArtPlayer 中选择“最高画质”。

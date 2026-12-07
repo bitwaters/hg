@@ -49,6 +49,7 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 		}
 		if e.streamErr == nil && e.active && !validFirstSegment(e.path) && e.ready != nil {
 			m.grantLocked(e, a)
+			m.confirmNextLocked(e, ctx)
 			if prefixSeconds(ctx) == 0 {
 				e.wantFull = true
 			}
@@ -70,6 +71,7 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 		}
 		if e.streamErr == nil && (e.record.Complete || e.active || e.record.PrefixSeconds > 0) && validFirstSegment(e.path) {
 			m.grantLocked(e, a)
+			m.confirmNextLocked(e, ctx)
 			if e.owner != a {
 				m.metrics.SharedHits++
 			}
@@ -142,6 +144,8 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 	entry.active = true
 	entry.wantFull = prefixSeconds(ctx) == 0
 	entry.background, _ = ctx.Value(backgroundKey{}).(bool)
+	entry.nextDemand = nextDemand(ctx)
+	entry.watch, _ = ctx.Value(watchKey{}).(string)
 	if !entry.background {
 		m.markDemandLocked(entry, a)
 	}
@@ -150,6 +154,10 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 		entry.wantFull = true
 		entry.background = false
 		m.markDemandLocked(entry, a)
+	}
+	if job := m.jobs[entry.requestKey]; job != nil && !job.bg {
+		entry.wantFull = true
+		entry.background = false
 	}
 	entry.streamErr = nil
 	entry.pin = time.Now().Add(90 * time.Second)
@@ -335,6 +343,17 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		}
 		m.Unlock()
 	}
+	m.Lock()
+	prepareNext := entry.nextDemand
+	m.Unlock()
+	if prepareNext {
+		for _, block := range []int64{0, min(int64(1), (input.size-1)/inputBlockSize), (input.size - 1) / inputBlockSize} {
+			if _, err := input.block(block); err != nil {
+				productionErr = err
+				return
+			}
+		}
+	}
 	proxy := input.server()
 	defer proxy.Close()
 	for {
@@ -342,14 +361,19 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		if productionErr = os.MkdirAll(stage, 0700); productionErr != nil {
 			return
 		}
-		slots := m.processing
-		if copyTracks {
-			slots = m.remux
-		}
-		select {
-		case slots <- struct{}{}:
-		case <-ctx.Done():
-			productionErr = ctx.Err()
+		release, acquireErr := m.acquireProcessing(ctx, copyTracks, func() int {
+			m.Lock()
+			defer m.Unlock()
+			if !entry.background || entry.watched(time.Now()) {
+				return 0
+			}
+			if entry.nextDemand {
+				return 1
+			}
+			return 2
+		})
+		if acquireErr != nil {
+			productionErr = acquireErr
 			return
 		}
 		runCtx, stop := context.WithCancel(ctx)
@@ -368,7 +392,7 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		err = cmd.Start()
 		if err != nil {
 			stop()
-			<-slots
+			release()
 			productionErr = err
 			return
 		}
@@ -414,7 +438,7 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		}
 		ticker.Stop()
 		stop()
-		<-slots
+		release()
 		if productionErr != nil {
 			return
 		}

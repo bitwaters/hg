@@ -5,4 +5,4 @@ export function shouldPreload(c:PreloadConditions):boolean{
  // Start early once the current episode has a safe buffer. At high speed or near the end, allow smaller buffers.
  return c.buffered>=Math.min(Math.max(4,8*speed),c.remaining)||actualRemaining<=c.estimate+8&&c.buffered>=Math.min(3*speed,c.remaining);
 }
-export function preparationEstimate(samples:number[]):number{if(!samples.length)return 15;const ordered=samples.slice(-12).sort((a,b)=>a-b);return Math.max(3,Math.min(100,ordered[Math.ceil(ordered.length*.8)-1]+3))}
+export function preparationEstimate(samples:number[]):number{if(!samples.length)return 45;const ordered=samples.slice(-12).sort((a,b)=>a-b);return Math.max(3,Math.min(100,ordered[Math.ceil(ordered.length*.9)-1]+5))}

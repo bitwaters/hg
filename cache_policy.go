@@ -32,7 +32,7 @@ func (m *mediaCoordinator) limits() cachePolicy {
 	if m.policy.Hard > 0 {
 		return m.policy
 	}
-	return cachePolicy{26 * GiB, 24 * GiB, 21 * GiB, 18 * GiB, 3 * GiB, 3 * GiB, 2 * GiB, 1000}
+	return cachePolicy{26 * GiB, 24 * GiB, 21 * GiB, 22 * GiB, 1 * GiB, 3 * GiB, 3 * GiB, 1000}
 }
 
 type cacheMetrics struct {
@@ -241,17 +241,17 @@ func (m *mediaCoordinator) cleanLocked(need int64) bool {
 	usage := m.usageLocked()
 	free := m.freeLocked()
 	target := p.Hard
-	pressure := usage+need >= p.High || free < 5*GiB
+	pressure := usage+need >= p.High || free < 4*GiB
 	if pressure {
 		target = p.Low
 	}
 	sort.SliceStable(list, func(i, j int) bool {
 		rank := func(e *cachedMedia) int {
 			if e.record == nil || !e.record.Complete && e.record.PrefixSeconds == 0 {
-				return 0
+				return 1
 			}
 			if e.record.PrefixSeconds > 0 && e.demand.IsZero() {
-				return 1
+				return 0
 			}
 			if now.Before(e.recentUntil) {
 				return 4
@@ -269,7 +269,7 @@ func (m *mediaCoordinator) cleanLocked(need int64) bool {
 	})
 	for _, e := range list {
 		classOver := e.record != nil && (e.record.Complete && full > p.Full || e.record.PrefixSeconds > 0 && (prefix > p.Prefix || count > p.PrefixCount) || !e.record.Complete && e.record.PrefixSeconds == 0 && input > p.Input)
-		if usage+need <= target && free >= 5*GiB && !classOver {
+		if usage+need <= target && free >= 4*GiB && !classOver {
 			continue
 		}
 		if m.removeLocked(e) {
@@ -288,7 +288,10 @@ func (m *mediaCoordinator) cleanLocked(need int64) bool {
 	return usage+need <= p.Hard
 }
 func (m *mediaCoordinator) backgroundAllowedLocked() bool {
-	if time.Now().Before(m.foregroundUntil) || m.freeLocked() < 5*GiB {
+	if time.Now().Before(m.foregroundUntil) || m.freeLocked() < 4*GiB {
+		return false
+	}
+	if m.hasWatchLocked() {
 		return false
 	}
 	active := 0
@@ -325,7 +328,7 @@ func (m *mediaCoordinator) admitLocked(need int64, bg bool) bool {
 	}
 	free := m.freeLocked()
 	if bg {
-		return free-need >= 5*GiB
+		return free-need >= 4*GiB
 	}
 	return free-need >= 3*GiB
 }

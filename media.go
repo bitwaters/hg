@@ -40,12 +40,18 @@ func allowedCDN(u *url.URL) bool {
 func (a *adapter) prepareMP4(ctx context.Context, pb *model.Playback) (string, error) {
 	m := a.mediaCoordinator()
 	// The rare legacy fallback shares the CPU/network budget with HLS producers.
-	select {
-	case m.processing <- struct{}{}:
-		defer func() { <-m.processing }()
-	case <-ctx.Done():
-		return "", ctx.Err()
+	rank := 0
+	if bg, _ := ctx.Value(backgroundKey{}).(bool); bg {
+		rank = 2
+		if nextDemand(ctx) {
+			rank = 1
+		}
 	}
+	release, err := m.acquireProcessing(ctx, false, func() int { return rank })
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	select {
 	case m.network <- struct{}{}:
 		defer func() { <-m.network }()

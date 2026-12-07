@@ -1,3 +1,5 @@
+> 本文记录此前方案。当前有效的观看优先调度、双槽连播和缓存预算见 [watch-session-playback.md](watch-session-playback.md)。
+
 # 持续播放优化
 
 本轮针对公网观看多次缓冲及HLS失败：

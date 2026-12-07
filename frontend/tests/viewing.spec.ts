@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 const drama = { id: '7710503618658454553', title: '回归测试短剧', description: '这是一条自动化回归测试资料。', cover: '', episodeCount: 3 };
 const detail = { ...drama, status: 'finished', episodes: [1, 2, 3].map(n => ({ number: n, id: `771050556482809346${n}`, state: n === 3 ? 'unavailable' : 'listed' })) };
 test.beforeEach(async ({ page }) => {
+  await page.route('**/api/watch-session',route=>route.fulfill({json:{ok:true}}));
   await page.route('**/api/prewarm',route=>route.fulfill({status:202,json:{accepted:0}}));
   await page.route('**/api/playback-events',route=>route.fulfill({status:204}));
   await page.route('**/api/playback-metrics',route=>route.fulfill({status:204}));
@@ -62,7 +63,7 @@ test('ArtPlayer mounts one correct episode and progress restores after reopening
   expect(saved.history[0].drama.mediaUrl).toBeUndefined();
   await page.getByRole('button', { name: `继续观看《${drama.title}》第 2 集` }).click();
   await expect(page.locator('.watch-view video')).toHaveAttribute('src', '/api/media/test-2');
-  await expect.poll(() => page.locator('.watch-view video').evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThanOrEqual(9);
+  await expect.poll(() => page.locator('.playback-slot.is-active video').evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThanOrEqual(9);
   expect(requests).toContain('2');
 });
 test('upstream failure is visible and can be retried without fake content', async ({ page }) => {
@@ -154,23 +155,26 @@ test('quality switch resumes and only next episode is prefetched after playback'
  await page.route('**/api/inspect*',route=>{const u=new URL(route.request().url());calls.push({episode:u.searchParams.get('episode'),quality:u.searchParams.get('quality'),prefetch:u.searchParams.get('prefetch')==='1'});return route.fulfill({json:{state:'media_ready',mediaUrl:`/api/media/test-${u.searchParams.get('episode')}-${u.searchParams.get('quality')}`,quality:u.searchParams.get('quality'),qualities:['540p','720p'],preparationMs:1000,notes:[]}})});
  await page.route('**/api/media/test-*',route=>route.fulfill({body:clip,contentType:'video/mp4',headers:{'Accept-Ranges':'bytes'}}));
  await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();
- const video=page.locator('video');await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.readyState)).toBeGreaterThanOrEqual(2);
+ const video=page.locator('.playback-slot.is-active video');await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.readyState)).toBeGreaterThanOrEqual(2);
  await video.evaluate((v:HTMLVideoElement)=>{v.pause();v.currentTime=8;v.dispatchEvent(new Event('timeupdate'))});
  await video.evaluate((v:HTMLVideoElement)=>{(window as any).__qualityVideo=v;v.volume=.35});
  await page.locator('.art-control-fullscreenWeb').click();
- await expect(page.locator('.art-video-player')).toHaveClass(/art-fullscreen-web/);
+ await expect(page.locator('.art-container')).toHaveClass(/watch-media-fullscreen/);
  await page.locator('.art-control-definition').click();await page.locator('.art-control-definition').getByText('720P',{exact:true}).click();
  await expect(video).toHaveAttribute('src','/api/media/test-1-720p');await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThanOrEqual(7);
- expect(await video.evaluate(v=>v===(window as any).__qualityVideo)).toBe(true);
- await expect(page.locator('.art-video-player')).toHaveClass(/art-fullscreen-web/);
+ expect(await video.evaluate(v=>v===(window as any).__qualityVideo)).toBe(false);
+ await expect(page.locator('.art-container')).toHaveClass(/watch-media-fullscreen/);
  await page.locator('.art-control-fullscreenWeb').click();
  expect(await video.evaluate((v:HTMLVideoElement)=>v.paused)).toBe(true);
  expect(await video.evaluate((v:HTMLVideoElement)=>v.volume)).toBeCloseTo(.35);
  expect(calls.filter(c=>c.prefetch)).toHaveLength(0);
  await video.evaluate((v:HTMLVideoElement)=>{v.currentTime=13;void v.play()});
- await expect.poll(()=>calls.filter(c=>c.prefetch).length,{timeout:14000}).toBe(2);
+ await expect.poll(()=>calls.filter(c=>c.prefetch).length,{timeout:14000}).toBe(1);
  expect(calls.find(c=>c.prefetch)).toEqual({episode:'2',quality:'720p',prefetch:true});
- await expect(page.getByText('下一集已就绪',{exact:false})).toBeVisible();
+ // Native MP4 may stop preload below 15 seconds; the API alone must not
+ // claim ready. HLS readiness and unchanged MediaSource are checked below.
+ await expect(page.locator('.playing-status')).toContainText(/下一集/);
+ await expect(page.locator('.playback-slot[aria-hidden="true"] video')).toHaveCount(1);
  await page.getByRole('button',{name:'返回片库'}).click();
  const data=await page.evaluate(()=>JSON.parse(localStorage.getItem('hongguo.library.v1')||'{}'));expect(data.quality).toBe('720p');
 });
@@ -190,7 +194,7 @@ test('switching episode pauses old media while next episode prepares',async({pag
  const clip=await readFile('/tmp/hongguo-ui-test.mp4');let pending=false;let release=()=>{};const nextReady=new Promise<void>(resolve=>{release=resolve});
  await page.route('**/api/inspect*',async route=>{const n=new URL(route.request().url()).searchParams.get('episode');if(n==='2'){pending=true;await nextReady}await route.fulfill({json:{state:'media_ready',mediaUrl:`/api/media/pause-${n}`,qualities:['540p'],quality:'540p'}})});
  await page.route('**/api/media/pause-*',route=>route.fulfill({body:clip,contentType:'video/mp4'}));
- await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();const video=page.locator('video');await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();const video=page.locator('.playback-slot.is-active video');await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
  await page.getByRole('button',{name:'播放第 2 集',exact:true}).click();await expect.poll(()=>pending).toBe(true);expect(await video.evaluate((v:HTMLVideoElement)=>v.paused)).toBe(true);await expect(video).toHaveAttribute('src','/api/media/pause-1');release();await expect(video).toHaveAttribute('src','/api/media/pause-2');
 });
 
@@ -198,7 +202,7 @@ test('media failure retry is clickable and reloads the same cached URL',async({p
  const clip=await readFile('/tmp/hongguo-ui-test.mp4');let fixed=false,mediaCalls=0,inspections=0;
  await page.route('**/api/inspect*',route=>{inspections++;return route.fulfill({json:{state:'media_ready',mediaUrl:'/api/media/retry-same',qualities:['540p'],quality:'540p'}})});
  await page.route('**/api/media/retry-same',route=>{mediaCalls++;return fixed?route.fulfill({body:clip,contentType:'video/mp4'}):route.fulfill({status:404,body:'temporary failure'})});
- await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();const retry=page.getByRole('button',{name:'重新尝试',exact:true});await expect(retry).toBeVisible();const before=mediaCalls;fixed=true;await retry.click();await expect.poll(()=>inspections).toBe(2);await expect.poll(()=>mediaCalls).toBeGreaterThan(before);await expect.poll(()=>page.locator('video').evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();const retry=page.getByRole('button',{name:'重新尝试',exact:true});await expect(retry).toBeVisible();const before=mediaCalls;fixed=true;await retry.click();await expect.poll(()=>inspections).toBe(2);await expect.poll(()=>mediaCalls).toBeGreaterThan(before);await expect.poll(()=>page.locator('.playback-slot.is-active video').evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
 });
 
 test('manual viewing can preload early while automatic next episode is disabled',async({page})=>{
@@ -206,7 +210,7 @@ test('manual viewing can preload early while automatic next episode is disabled'
  await page.addInitScript(()=>localStorage.setItem('hongguo.library.v1',JSON.stringify({favorites:[],history:[],speed:2,autoplay:false,preload:true})));
  await page.route('**/api/inspect*',route=>{const u=new URL(route.request().url());if(u.searchParams.get('prefetch')==='1')prefetched++;return route.fulfill({json:{state:'media_ready',mediaUrl:`/api/media/early-${u.searchParams.get('episode')}`,qualities:['540p'],quality:'540p',preparationMs:1000}})});
  await page.route('**/api/media/early-*',route=>route.fulfill({body:clip,contentType:'video/mp4'}));
- await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>page.locator('.watch-view video').evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>page.locator('.playback-slot.is-active video').evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
  await expect(page.getByRole('checkbox',{name:'自动播放下一集'})).not.toBeChecked();await expect.poll(()=>prefetched,{timeout:12000}).toBe(1);
  await page.getByRole('checkbox',{name:'提前准备下一集'}).uncheck();await expect(page.getByRole('checkbox',{name:'自动播放下一集'})).not.toBeChecked();
 });
@@ -216,8 +220,8 @@ test('HLS plays before the final playlist and follows later segments',async({pag
  const lines=manifest.split('\n');let segments=0;const partial:string[]=[];for(const line of lines){if(line.startsWith('#EXTINF:')&&segments>=4)break;if(line.endsWith('.m4s'))segments++;partial.push(line)}
  await page.route('**/api/inspect*',route=>route.fulfill({json:{state:'media_ready',mediaUrl:base+'index.m3u8',mediaType:'hls',durationSeconds:24,quality:'540p',qualities:['540p']}}));
  await page.route(`**${base}*`,async route=>{const name=new URL(route.request().url()).pathname.split('/').pop()!;if(name==='index.m3u8'){if(!complete)partialRequests++;return route.fulfill({body:complete?manifest:partial.join('\n')+'\n',contentType:'application/vnd.apple.mpegurl'})};return route.fulfill({body:await readFile('/tmp/hongguo-hls-fixture/'+name),contentType:'video/mp4'})});
- await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>page.locator('.watch-view video').evaluate((v:HTMLVideoElement)=>v.currentTime),{timeout:12000}).toBeGreaterThan(0);expect(partialRequests).toBeGreaterThan(0);expect(complete).toBe(false);
- complete=true;await expect.poll(()=>page.locator('.watch-view video').evaluate((v:HTMLVideoElement)=>v.duration),{timeout:15000}).toBeGreaterThan(23);await page.getByRole('button',{name:'返回片库'}).click();
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>page.locator('.playback-slot.is-active video').evaluate((v:HTMLVideoElement)=>v.currentTime),{timeout:12000}).toBeGreaterThan(0);expect(partialRequests).toBeGreaterThan(0);expect(complete).toBe(false);
+ complete=true;await expect.poll(()=>page.locator('.playback-slot.is-active video').evaluate((v:HTMLVideoElement)=>v.duration),{timeout:15000}).toBeGreaterThan(23);await page.getByRole('button',{name:'返回片库'}).click();
 });
 
 test('homepage warms 30 then 50 candidates and details raise prefix priority',async({page})=>{
@@ -232,11 +236,11 @@ test('homepage warms 30 then 50 candidates and details raise prefix priority',as
  expect(snapshots.every(s=>s.items.length<=50)).toBe(true);
 });
 
-test('switching while full promotion is pending uses foreground preparation',async({page})=>{
+test('switching joins pending next demand and falls back to foreground on failure',async({page})=>{
  const clip=await readFile('/tmp/hongguo-ui-test.mp4');let promotionPending=false,foregroundNext=0;let release!:()=>void;const blocked=new Promise<void>(r=>release=r);
  await page.route('**/api/inspect*',async route=>{const u=new URL(route.request().url()),n=u.searchParams.get('episode');const bg=u.searchParams.get('prefetch')==='1';if(n==='2'&&bg&&u.searchParams.get('scope')!=='prefix'){promotionPending=true;await blocked;await route.fulfill({status:502,json:{error:'test temporary failure'}}).catch(()=>{});return}if(n==='2'&&!bg)foregroundNext++;await route.fulfill({json:{state:'media_ready',mediaUrl:`/api/media/lifecycle-${n}`,durationSeconds:24,quality:'1080p',qualities:['1080p']}}).catch(()=>{})});
  await page.route('**/api/media/lifecycle-*',route=>route.fulfill({body:clip,contentType:'video/mp4'}));
- try{await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();const video=page.locator('.watch-view video');await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.readyState)).toBeGreaterThanOrEqual(2);await video.evaluate((v:HTMLVideoElement)=>{v.currentTime=11;void v.play()});await expect.poll(()=>promotionPending,{timeout:14000}).toBe(true);await page.getByRole('button',{name:'播放第 2 集',exact:true}).click();await expect.poll(()=>foregroundNext).toBe(1);await expect(video).toHaveAttribute('src','/api/media/lifecycle-2');release();await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0)}finally{release()}
+ try{await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();const video=page.locator('.playback-slot.is-active video');await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.readyState)).toBeGreaterThanOrEqual(2);await video.evaluate((v:HTMLVideoElement)=>{v.currentTime=11;void v.play()});await expect.poll(()=>promotionPending,{timeout:14000}).toBe(true);await page.getByRole('button',{name:'播放第 2 集',exact:true}).click();release();await expect.poll(()=>foregroundNext).toBe(1);await expect(video).toHaveAttribute('src','/api/media/lifecycle-2');await expect.poll(()=>video.evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0)}finally{release()}
 });
 
 test('HTTP-style crypto without randomUUID renders homepage and player',async({page})=>{
@@ -244,12 +248,37 @@ test('HTTP-style crypto without randomUUID renders homepage and player',async({p
  await page.addInitScript(()=>{Object.defineProperty(globalThis.crypto,'randomUUID',{value:undefined,configurable:true})});
  await page.route('**/api/inspect*',route=>route.fulfill({json:{state:'media_ready',mediaUrl:'/api/media/http-compat',quality:'1080p',qualities:['1080p']}}));
  const clip=await readFile('/tmp/hongguo-ui-test.mp4');await page.route('**/api/media/http-compat',route=>route.fulfill({contentType:'video/mp4',body:clip}));
- await page.goto('/');await expect(page.getByRole('heading',{name:drama.title,exact:true})).toBeVisible();await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>page.locator('.watch-view video').evaluate((v:HTMLVideoElement)=>v.readyState)).toBeGreaterThanOrEqual(2);expect(errors).toEqual([]);
+ await page.goto('/');await expect(page.getByRole('heading',{name:drama.title,exact:true})).toBeVisible();await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>page.locator('.playback-slot.is-active video').evaluate((v:HTMLVideoElement)=>v.readyState)).toBeGreaterThanOrEqual(2);expect(errors).toEqual([]);
 });
 
 test('failed HLS automatically prepares isolated MP4 fallback',async({page})=>{
  const clip=await readFile('/tmp/hongguo-ui-test.mp4');let fallbackCalls=0;
  await page.route('**/api/inspect*',route=>{const mp4=new URL(route.request().url()).searchParams.get('delivery')==='mp4';if(mp4)fallbackCalls++;return route.fulfill({json:{state:'media_ready',mediaUrl:mp4?'/api/media/recovery-mp4':'/api/media/'+'f'.repeat(40)+'/index.m3u8',durationSeconds:24,quality:'1080p',qualities:['1080p']}})});
  await page.route('**/api/media/'+ 'f'.repeat(40)+'/**',route=>route.fulfill({status:404}));await page.route('**/api/media/recovery-mp4',route=>route.fulfill({body:clip,contentType:'video/mp4'}));
- await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>fallbackCalls,{timeout:25000}).toBe(1);await expect(page.locator('.watch-view video')).toHaveAttribute('src','/api/media/recovery-mp4');await expect.poll(()=>page.locator('.watch-view video').evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>fallbackCalls,{timeout:25000}).toBe(1);await expect(page.locator('.playback-slot.is-active video')).toHaveAttribute('src','/api/media/recovery-mp4');await expect.poll(()=>page.locator('.playback-slot.is-active video').evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
+});
+
+test('five HLS episodes reuse buffered slots and preserve a visible frame through handoff',async({page})=>{
+ test.setTimeout(110000);
+ const episodes=Array.from({length:5},(_,i)=>({number:i+1,id:String(i+1),state:'listed'}));
+ await page.route('**/api/series*',r=>r.fulfill({json:{...detail,episodeCount:5,episodes}}));
+ await page.addInitScript(()=>localStorage.setItem('hongguo.library.v1',JSON.stringify({favorites:[],history:[],speed:2,autoplay:true,preload:true,quality:'best'})));
+ const manifest=await readFile('/tmp/hongguo-hls-fixture/index.m3u8');
+ let foreground=0,background=0;
+ await page.route('**/api/inspect*',r=>{const q=new URL(r.request().url()).searchParams,n=q.get('episode')!,token=n.repeat(40);if(q.get('prefetch')==='1')background++;else foreground++;return r.fulfill({json:{state:'media_ready',mediaUrl:`/api/media/${token}/index.m3u8`,durationSeconds:24,quality:'1080p',qualities:['1080p']}})});
+ await page.route(/\/api\/media\/[1-5]{40}\/.+/,async r=>{const name=new URL(r.request().url()).pathname.split('/').pop()!;return r.fulfill({body:name==='index.m3u8'?manifest:await readFile('/tmp/hongguo-hls-fixture/'+name),contentType:name==='index.m3u8'?'application/vnd.apple.mpegurl':'video/mp4'})});
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();
+ const active=page.locator('.playback-slot.is-active video');await expect.poll(()=>active.evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
+ for(let n=1;n<=4;n++){
+  await expect(page.getByText('下一集已就绪',{exact:false})).toBeVisible({timeout:14000});
+  await page.locator(`.playback-slot[data-episode="${n+1}"] video`).evaluate(v=>{(window as any).__preparedVideo=v;(window as any).__preparedSrc=(v as HTMLVideoElement).src});
+  await expect(page.locator('.playback-slot')).toHaveCount(2);
+  if(n===1){await page.locator('.is-active .art-control-fullscreenWeb').click();await expect(page.locator('.art-container')).toHaveClass(/watch-media-fullscreen/)}
+  await expect(page.locator(`.playback-slot.is-active[data-episode="${n+1}"]`)).toBeVisible({timeout:18000});
+  expect(await active.evaluate(v=>v===(window as any).__preparedVideo&&(v as HTMLVideoElement).src===(window as any).__preparedSrc)).toBe(true);
+  await expect(page.locator('.art-container')).toHaveClass(/watch-media-fullscreen/);
+  await expect(page.locator('.screen-state')).toHaveCount(0);
+ }
+ await expect.poll(()=>active.evaluate((v:HTMLVideoElement)=>v.ended),{timeout:18000}).toBe(true);
+ expect(foreground).toBe(1);expect(background).toBe(4);
 });

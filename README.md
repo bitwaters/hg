@@ -130,3 +130,5 @@ TEST_BASE_URL=http://127.0.0.1:17890 node scripts/live-smoke.mjs
 - 工具来源与许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
 这是非官方个人播放器，内容权利归原权利人所有。已验证的样本不代表所有剧集或后续接口持续可用。
+
+当前观看优先的缓存和连播策略见 [设计与运行说明](docs/watch-session-playback.md)。此前缓存文档中的预算和预热调度以此为准。

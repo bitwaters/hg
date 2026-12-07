@@ -7,5 +7,5 @@ test('preload starts early with safe buffering and respects playback speed',()=>
 });
 test('preload respects resource constraints and preparation history',()=>{
  for(const flag of ['paused','hidden','saveData','slow'] as const)assert.equal(shouldPreload({...safe,[flag]:true}),false);
- assert.equal(shouldPreload({...safe,elapsed:1}),false);assert.equal(preparationEstimate([]),15);assert.equal(preparationEstimate([4,5,6,7,30]),10);
+ assert.equal(shouldPreload({...safe,elapsed:1}),false);assert.equal(preparationEstimate([]),45);assert.equal(preparationEstimate([4,5,6,7,30]),35);
 });

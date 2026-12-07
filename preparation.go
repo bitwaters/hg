@@ -19,6 +19,10 @@ import (
 type qualityKey struct{}
 type backgroundKey struct{}
 type deliveryKey struct{}
+type watchKey struct{}
+type nextDemandKey struct{}
+
+func nextDemand(ctx context.Context) bool { v, _ := ctx.Value(nextDemandKey{}).(bool); return v }
 
 func mp4Delivery(ctx context.Context) bool { v, _ := ctx.Value(deliveryKey{}).(bool); return v }
 func playbackCacheQuality(ctx context.Context) string {
@@ -53,6 +57,7 @@ func playbackRequestContext(r *http.Request) context.Context {
 		}
 		ctx = context.WithValue(ctx, prefixKey{}, n)
 	}
+	ctx = context.WithValue(ctx, watchKey{}, r.URL.Query().Get("watch"))
 	return context.WithValue(ctx, backgroundKey{}, r.URL.Query().Get("prefetch") == "1")
 }
 func playableStreams(pb *model.Playback) *model.Playback {
@@ -105,6 +110,10 @@ type preparationJob struct {
 	done     chan struct{}
 	cancel   context.CancelFunc
 	bg       bool
+	next     bool
+	watch    string
+	episode  int
+	page     string
 	waiters  int
 	progress preparationProgress
 	result   *inspection
@@ -117,6 +126,8 @@ type cachedMedia struct {
 	record        *packageRecord
 	active        bool
 	background    bool
+	nextDemand    bool
+	watch         string
 	requestKey    string
 	cancel        context.CancelFunc
 	done          chan struct{}
@@ -140,16 +151,18 @@ type mediaCoordinator struct {
 	sync.Mutex
 	jobs            map[string]*preparationJob
 	gate            chan struct{}
+	nextGate        chan struct{}
 	files           map[string]*cachedMedia
 	reserved        int64
 	dir             string
 	network         chan struct{}
-	processing      chan struct{}
 	remux           chan struct{}
 	policy          cachePolicy
 	freeSpace       func(string) (int64, error)
 	removePath      func(string) error
 	warming         map[string]*warmSession
+	watching        map[string]*watchSession
+	processingQueue *priorityQueue
 	warmActive      int
 	foregroundUntil time.Time
 	recent          map[*adapter][]string
@@ -164,7 +177,7 @@ const preparationReservation int64 = 3 * maxMediaBytes
 func (a *adapter) mediaCoordinator() *mediaCoordinator {
 	a.coordinatorOnce.Do(func() {
 		if a.coordinator == nil {
-			a.coordinator = &mediaCoordinator{jobs: map[string]*preparationJob{}, gate: make(chan struct{}, 2), files: map[string]*cachedMedia{}, dir: filepath.Join(".cache", "media"), network: make(chan struct{}, 4), processing: make(chan struct{}, 1), remux: make(chan struct{}, 1)}
+			a.coordinator = &mediaCoordinator{jobs: map[string]*preparationJob{}, gate: make(chan struct{}, 2), files: map[string]*cachedMedia{}, dir: filepath.Join(".cache", "media"), network: make(chan struct{}, 4), remux: make(chan struct{}, 1)}
 		}
 	})
 	return a.coordinator
@@ -188,6 +201,9 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 	reportPreparation(ctx, "queued")
 	m := a.mediaCoordinator()
 	m.Lock()
+	watch, _ := ctx.Value(watchKey{}).(string)
+	next := bg && m.isNextLocked(a, watch, page, n)
+	ctx = context.WithValue(ctx, nextDemandKey{}, next)
 	if !bg {
 		m.foregroundUntil = time.Now().Add(3 * time.Second)
 	}
@@ -209,7 +225,9 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 					entry.wantFull = true
 					continue
 				}
-				entry.cancel()
+				if !entry.nextDemand {
+					entry.cancel()
+				}
 			}
 		}
 		for k, j := range m.jobs {
@@ -217,7 +235,7 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 				j.bg = false
 				continue
 			}
-			if k != key && j.bg {
+			if k != key && j.bg && !j.next {
 				j.cancel()
 			}
 		}
@@ -242,7 +260,7 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 		j = nil
 	}
 	if j == nil {
-		if bg && !m.backgroundAllowedLocked() {
+		if bg && !next && !m.backgroundAllowedLocked() {
 			m.Unlock()
 			return nil, errors.New("后台预热暂缓")
 		}
@@ -250,17 +268,35 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 		worker, cancel := context.WithTimeout(context.Background(), 160*time.Second)
 		worker = context.WithValue(worker, qualityKey{}, requestedQuality(ctx))
 		worker = context.WithValue(worker, backgroundKey{}, bg)
+		worker = context.WithValue(worker, nextDemandKey{}, next)
+		worker = context.WithValue(worker, watchKey{}, watch)
 		worker = context.WithValue(worker, deliveryKey{}, mp4Delivery(ctx))
 		worker = context.WithValue(worker, prefixKey{}, prefixSeconds(ctx))
 		reservation := &reservationTicket{}
 		worker = context.WithValue(worker, reservationKey{}, reservation)
-		j = &preparationJob{ctx: worker, key: key, done: make(chan struct{}), cancel: cancel, bg: bg, progress: preparationProgress{Stage: "queued"}}
+		j = &preparationJob{ctx: worker, key: key, done: make(chan struct{}), cancel: cancel, bg: bg, next: next, watch: watch, episode: n, page: page, progress: preparationProgress{Stage: "queued"}}
 		m.jobs[key] = j
 		job := j
 		go func() {
 			start := time.Now()
 			var result *inspection
 			var err error
+			// At most one next-demand resolver occupies a setup slot. The
+			// second setup slot remains available for actual foreground work.
+			if next {
+				m.Lock()
+				if m.nextGate == nil {
+					m.nextGate = make(chan struct{}, 1)
+				}
+				nextGate := m.nextGate
+				m.Unlock()
+				select {
+				case nextGate <- struct{}{}:
+					defer func() { <-nextGate }()
+				case <-worker.Done():
+					err = worker.Err()
+				}
+			}
 			select {
 			case m.gate <- struct{}{}:
 				if worker.Err() != nil {
@@ -417,7 +453,7 @@ func (a *adapter) serveLease(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("buffering") == "1" {
 			m.foregroundUntil = time.Now().Add(10 * time.Second)
 			for _, other := range m.files {
-				if other != e && other.active && other.background && !other.watched(time.Now()) && other.cancel != nil {
+				if other != e && other.active && other.background && !other.nextDemand && !other.watched(time.Now()) && other.cancel != nil {
 					other.cancel()
 				}
 			}
@@ -468,12 +504,13 @@ func (a *adapter) cachedPlaybackContextLocked(ctx context.Context, page string, 
 		return nil
 	}
 	if e := a.coordinator.files[token]; e != nil {
+		a.coordinator.confirmNextLocked(e, ctx)
 		if e.record != nil && !e.record.Complete && !e.active && e.record.PrefixSeconds > 0 && prefixSeconds(ctx) == 0 && e.resume != nil && e.streamErr == nil {
 			e.pin = time.Now().Add(90 * time.Second)
 			if !e.promoting {
 				need := max(int64(0), preparationReservation-e.size)
 				bg, _ := ctx.Value(backgroundKey{}).(bool)
-				if bg && !a.coordinator.backgroundAllowedLocked() {
+				if bg && !nextDemand(ctx) && !a.coordinator.backgroundAllowedLocked() {
 					return nil
 				}
 				if !a.coordinator.admitLocked(need, bg) {
@@ -487,6 +524,9 @@ func (a *adapter) cachedPlaybackContextLocked(ctx context.Context, page string, 
 					work, cancel := context.WithTimeout(context.Background(), 160*time.Second)
 					defer cancel()
 					work = context.WithValue(work, backgroundKey{}, bg)
+					work = context.WithValue(work, nextDemandKey{}, nextDemand(ctx))
+					watch, _ := ctx.Value(watchKey{}).(string)
+					work = context.WithValue(work, watchKey{}, watch)
 					work = context.WithValue(work, reservationKey{}, ticket)
 					err := resume(work)
 					m := a.coordinator
