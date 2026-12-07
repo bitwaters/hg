@@ -16,4 +16,4 @@
 ## 4. Smooth startup follow-up
 - [x] 4.1 Add measured startup buffering and reuse supplied detail without redundant lookup.
 - [x] 4.2 Preserve selected-episode prewarm on watch registration and use a unified poster preparation surface.
-- [ ] 4.3 Validate fast/slow startup, existing playback regressions, push and deploy.
+- [x] 4.3 Validate fast/slow startup, existing playback regressions, push and deploy.
