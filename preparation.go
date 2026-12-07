@@ -484,7 +484,6 @@ func (a *adapter) startCacheMaintenance() {
 			m := a.mediaCoordinator()
 			m.Lock()
 			m.reconcileDemandsLocked()
-			m.cleanInputsLocked()
 			m.cleanLocked(0)
 			m.flushDirtyLocked()
 			m.Unlock()

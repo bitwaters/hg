@@ -243,6 +243,7 @@ func (m *mediaCoordinator) usageLocked() int64 {
 	return n
 }
 func (m *mediaCoordinator) cleanLocked(need int64) bool {
+	m.cleanInputsLocked(need)
 	now := time.Now()
 	p := m.limits()
 	list := []*cachedMedia{}

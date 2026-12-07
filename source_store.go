@@ -99,11 +99,12 @@ func (m *mediaCoordinator) cleanInputsLocked(needs ...int64) {
 		}
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].used.Before(list[j].used) })
+	pressure := m.usageLocked()+need >= m.limits().High
 	for _, e := range list {
 		if e.refs != 0 {
 			continue
 		}
-		if total+need <= m.limits().Input && time.Since(e.used) < 30*time.Minute && m.freeLocked() >= 4*GB {
+		if total+need <= m.limits().Input && time.Since(e.used) < 30*time.Minute && m.freeLocked() >= 4*GB && (!pressure || m.usageLocked()+need <= m.limits().Low) {
 			continue
 		}
 		// Mark as referenced across filesystem work, closing admission/delete races.

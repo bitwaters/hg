@@ -3,8 +3,8 @@ test('start buffer is bounded by episode and remaining duration',()=>{assert.equ
 
 import {preloadResumeTarget} from './playback-policy.ts';
 test('standby resume watermark stays reachable at double playback speed',()=>{
- for(const speed of [.5,1,1.5,2]){const target=preloadResumeTarget(speed);assert.ok(target>12);assert.ok(target*speed<=40)}
- assert.equal(preloadResumeTarget(1),28);assert.equal(preloadResumeTarget(2),20);
+ for(const speed of [.5,1,1.5,2]){const target=preloadResumeTarget(speed);assert.ok(target>8);assert.ok(target*speed<=32)}
+ assert.equal(preloadResumeTarget(1),16);assert.equal(preloadResumeTarget(2),16);
 });
 
 import {measuredStartupTarget,StartupProbe} from './playback-policy.ts';

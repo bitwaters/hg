@@ -227,3 +227,24 @@ func TestStoppedPrefixIsReadableButNotStartupSafe(t *testing.T) {
 		t.Fatal("ready resumed output was blocked")
 	}
 }
+
+func TestGlobalPressureReclaimsIdleSourceBeforePlayableOutput(t *testing.T) {
+	_, m := testCache(t)
+	m.policy = cachePolicy{Hard: 100, High: 90, Low: 80, Full: 100, Input: 30, Prefix: 10, Temp: 100, PrefixCount: 1000}
+	output := cacheEntry(t, m, "playable", packageRecord{Complete: true}, 0)
+	output.size = 70
+	path := filepath.Join(t.TempDir(), "source")
+	_ = os.MkdirAll(path, 0700)
+	_ = os.WriteFile(filepath.Join(path, "block"), []byte("source"), 0600)
+	m.inputs = map[string]*sourceEntry{"idle": {path: path, gate: make(chan struct{}, 1), size: 20, used: time.Now()}}
+	m.Lock()
+	ok := m.cleanLocked(0)
+	remaining := m.usageLocked()
+	m.Unlock()
+	if !ok || m.files["playable"] == nil || remaining != 70 {
+		t.Fatal("idle source displaced playable output", ok, remaining)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("idle source was not reclaimed under global pressure")
+	}
+}

@@ -143,7 +143,7 @@ export function usePlaybackController({ initial, initialEpisode, library, update
     // Hysteresis preserves the standby MediaSource while yielding network to
     // the current episode. A final short tail counts as fully buffered.
     const safe=buffered/speed>=preloadResumeTarget(speed)||buffered+.2>=remaining;
-    const low=buffered/speed<12&&buffered+.2<remaining;
+    const low=buffered/speed<8&&buffered+.2<remaining;
     if(low)job.slot.stream.setLoading(false);else if(safe&&!job.slot.checkReady(speed,job.result?.durationSeconds))job.slot.stream.setLoading(true);
     if(job.serverSafe!==false&&job.slot.checkReady(speed,job.result?.durationSeconds)){job.slot.stream.setLoading(false);setPreloadStatus('下一集已就绪')}
    }
@@ -156,6 +156,7 @@ export function usePlaybackController({ initial, initialEpisode, library, update
     if(!task.slot&&canStandby(result.mediaUrl)){
      task.slot=new PlayerSlot(container.current!,result.mediaUrl,true,message=>{if(prefetch.current===task){cancelPrefetch();failures.current++;retryAt.current=Date.now()+Math.min(30000,1000*2**failures.current);setPreloadStatus(`下一集准备中断：${message}`)}});
      task.slot.host.dataset.episode=String(next.number);
+     if(bufferAhead(video)/video.playbackRate<preloadResumeTarget(video.playbackRate)&&bufferAhead(video)+.2<Math.max(0,(durationRef.current||video.duration)-video.currentTime))task.slot.stream.setLoading(false);
     }
     setPreloadStatus(task.slot?'正在缓冲下一集':'下一集服务器已准备');
    };
