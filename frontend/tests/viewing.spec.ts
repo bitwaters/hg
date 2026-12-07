@@ -256,7 +256,7 @@ test('HTTP-style crypto without randomUUID renders homepage and player',async({p
 test('failed HLS automatically prepares isolated MP4 fallback',async({page})=>{
  const clip=await readFile('/tmp/hongguo-ui-test.mp4');let fallbackCalls=0;
  await page.route('**/api/inspect*',route=>{const mp4=new URL(route.request().url()).searchParams.get('delivery')==='mp4';if(mp4)fallbackCalls++;return route.fulfill({json:{state:'media_ready',mediaUrl:mp4?'/api/media/recovery-mp4':'/api/media/'+'f'.repeat(40)+'/index.m3u8',durationSeconds:24,quality:'1080p',qualities:['1080p']}})});
- await page.route('**/api/media/'+ 'f'.repeat(40)+'/**',route=>route.fulfill({status:404}));await page.route('**/api/media/recovery-mp4',route=>route.fulfill({body:clip,contentType:'video/mp4'}));
+ await page.route('**/api/media/'+ 'f'.repeat(40)+'/**',route=>route.fulfill({status:200,body:'invalid HLS manifest'}));await page.route('**/api/media/recovery-mp4',route=>route.fulfill({body:clip,contentType:'video/mp4'}));
  await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect.poll(()=>fallbackCalls,{timeout:25000}).toBe(1);await expect(page.locator('.playback-slot.is-active video')).toHaveAttribute('src','/api/media/recovery-mp4');await expect.poll(()=>page.locator('.playback-slot.is-active video').evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
 });
 
@@ -369,7 +369,7 @@ test('HEVC Main fMP4 decodes through the production Hls light player',async({pag
 test('failed HEVC decoding falls back once to compatible HLS without MP4 work',async({page})=>{
  const policies:string[]=[];
  await page.route('**/api/inspect*',r=>{const q=new URL(r.request().url()).searchParams;policies.push(`${q.get('codec')}:${q.get('delivery')||'hls'}`);const hevc=q.get('codec')==='hevc-main';return r.fulfill({json:{state:'media_ready',outputCodec:hevc?'hevc':'h264',mediaUrl:`/api/media/${hevc?'hevc-bad':'h264-good'}/index.m3u8`,durationSeconds:24,notes:[]}})});
- await page.route('**/api/media/hevc-bad/*',r=>r.fulfill({status:404}));
+ await page.route('**/api/media/hevc-bad/*',r=>r.fulfill({status:200,body:'invalid HLS manifest'}));
  await page.route('**/api/media/h264-good/*',async r=>{const name=new URL(r.request().url()).pathname.split('/').pop()!;await r.fulfill({body:await readFile('/tmp/hongguo-hls-fixture/'+name),contentType:name.endsWith('m3u8')?'application/vnd.apple.mpegurl':'video/mp4'})});
  await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();
  await expect.poll(()=>page.locator('.playback-slot.is-active video').evaluate((v:HTMLVideoElement)=>v.currentTime),{timeout:18000}).toBeGreaterThan(0);
@@ -409,4 +409,12 @@ test('HEVC and AAC terminal timestamps close MSE after progressive EVENT becomes
  await expect.poll(()=>first.evaluate((v:HTMLVideoElement)=>v.currentTime)).toBeGreaterThan(0);
  await expect.poll(()=>page.evaluate(()=>(window as any).__tailEnded),{timeout:25000}).toBe(true);
  await expect.poll(()=>page.locator('.playback-slot[data-episode="2"].is-active video').evaluate((v:HTMLVideoElement)=>v.currentTime),{timeout:5000}).toBeGreaterThan(0);
+});
+
+test('transport failures keep the codec and never start duplicate conversion',async({page})=>{
+ test.setTimeout(35000);const requests:string[]=[];
+ await page.route('**/api/inspect*',r=>{requests.push(r.request().url());return r.fulfill({json:{state:'media_ready',outputCodec:'hevc',mediaUrl:'/api/media/offline/index.m3u8',durationSeconds:24,notes:[]}})});
+ await page.route('**/api/media/offline/*',r=>r.abort('internetdisconnected'));
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect(page.getByRole('alert')).toContainText('网络连接中断',{timeout:30000});
+ expect(requests).toHaveLength(1);expect(requests[0]).not.toContain('delivery=mp4');expect(requests[0]).toContain('codec=hevc-main');
 });

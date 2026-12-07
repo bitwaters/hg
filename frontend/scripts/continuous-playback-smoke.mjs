@@ -3,7 +3,7 @@ import {mkdir,writeFile} from 'node:fs/promises';
 import assert from 'node:assert/strict';
 const base=process.env.TEST_BASE_URL||'http://127.0.0.1:17890',series=process.env.TEST_SERIES||'7663510086244895768',episode=Number(process.env.TEST_EPISODE||98),count=Number(process.env.TEST_COUNT||5),speed=Number(process.env.TEST_SPEED||1),throttle=Number(process.env.TEST_MBPS||0),out=process.env.TEST_OUTPUT||'../.cache/continuous-playback';
 await mkdir(out,{recursive:true});
-const b=await chromium.launch({executablePath:process.env.BROWSER_PATH||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true}),c=await b.newContext({viewport:{width:1440,height:1000}}),p=await c.newPage();
+const b=await chromium.launch({executablePath:process.env.BROWSER_PATH||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',headless:true,args:process.env.TEST_DISABLE_QUIC==='1'?['--disable-quic']:[]}),c=await b.newContext({viewport:{width:1440,height:1000}}),p=await c.newPage();
 let progressTimer;
 const traffic=[];p.on('requestfailed',r=>{if(r.url().includes('/api/media/'))traffic.push({type:'failed',url:r.url(),error:r.failure()?.errorText})});p.on('response',r=>{if(r.url().includes('/api/media/'))traffic.push({type:'response',url:r.url(),status:r.status()})});
 const errors=[],requests=[],results=[];p.on('pageerror',e=>errors.push(e.message));
@@ -40,7 +40,7 @@ try{
  await p.getByRole('checkbox',{name:'自动播放下一集'}).uncheck();await p.getByRole('checkbox',{name:'提前准备下一集'}).uncheck();
  const q=await p.evaluate(()=>window.__continuous),played=q.videos.filter(v=>v.endedAt).slice(0,count);
  const boundaries=played.slice(1).map((v,i)=>({from:played[i].episode,to:v.episode,firstFrameGapMs:v.firstFrameAt-played[i].endedAt,playingGapMs:v.playingAt-played[i].endedAt,reused:v.reused,readyBeforeEnd:!!v.readyAt&&v.readyAt<played[i].endedAt}));
- const report={base,series,episode,count,speed,downloadMbps:throttle||null,startupMs:played[0].playingAt-start,blankMs:q.blankMs,maxSlots:q.maxSlots,stalls:played.reduce((n,v)=>n+v.stalls,0),stallMs:played.reduce((n,v)=>n+v.stallMs,0),boundaries,played,requests,errors};
+ const report={base,series,episode,count,speed,quicDisabled:process.env.TEST_DISABLE_QUIC==='1',downloadMbps:throttle||null,startupMs:played[0].playingAt-start,blankMs:q.blankMs,maxSlots:q.maxSlots,stalls:played.reduce((n,v)=>n+v.stalls,0),stallMs:played.reduce((n,v)=>n+v.stallMs,0),boundaries,played,requests,errors};
  await p.getByRole('button',{name:'返回片库',exact:true}).click();
  await writeFile(out+'/result.json',JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2));
  assert.equal(errors.length,0);assert.equal(played.length,count);assert.ok(q.maxSlots<=2);assert.ok(boundaries.every(v=>v.reused),'standby video was not reused');assert.equal(report.stalls,0,'mid-playback buffering');assert.ok(boundaries.filter(v=>v.readyBeforeEnd).every(v=>v.firstFrameGapMs<500),'ready handoff exceeded 500ms');

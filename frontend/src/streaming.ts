@@ -3,10 +3,11 @@ import {FragmentBudget} from './fragment-budget';
 import {reportPlayback,bufferAhead} from './playback-policy';
 
 export const canStandby=(url:string)=>url.endsWith('.m3u8')&&Hls.isSupported();
+export type StreamFailure='network'|'decode'|'format';
 export type StreamControl=(()=>void)&{controllable:boolean;setLoading:(enabled:boolean)=>void;promote:()=>void};
 // Each slot owns its MediaSource. No duplicate raw-byte cache can evict the
 // standby episode or count the same segments against two memory budgets.
-export function attachStream(video:HTMLVideoElement,url:string,onError:(message:string)=>void,warm=false):StreamControl {
+export function attachStream(video:HTMLVideoElement,url:string,onError:(message:string,kind?:StreamFailure)=>void,warm=false):StreamControl {
  let hls:Hls|undefined,dead=false,loading=true,budgetBlocked=false,lastFlush=0,manifestReady=false;
  const budget=new FragmentBudget();let budgetTimer:ReturnType<typeof setInterval>|undefined;
  let recoveryTimer:ReturnType<typeof setTimeout>|undefined;
@@ -21,7 +22,7 @@ export function attachStream(video:HTMLVideoElement,url:string,onError:(message:
  dispose.promote=()=>{warm=false;budgetBlocked=false;if(hls){hls.config.maxBufferLength=45;hls.config.maxMaxBufferLength=60;hls.config.maxBufferSize=64*1024*1024;}loading=true;resume()};
  if(!url.endsWith('.m3u8')){video.src=url;return dispose}
  if(!Hls.isSupported()&&video.canPlayType('application/vnd.apple.mpegurl')){video.src=url;return dispose}
- if(!Hls.isSupported()){onError('当前浏览器不支持分段视频，请使用支持MSE或原生HLS的浏览器');return dispose}
+ if(!Hls.isSupported()){onError('当前浏览器不支持分段视频，请使用支持MSE或原生HLS的浏览器','format');return dispose}
  hls=new Hls({autoStartLoad:false,manifestLoadingMaxRetry:2,levelLoadingMaxRetry:2,fragLoadingMaxRetry:2,startPosition:0,lowLatencyMode:false,liveDurationInfinity:false,liveSyncDurationCount:100000,maxBufferLength:warm?30:45,maxMaxBufferLength:warm?32:60,backBufferLength:10,maxBufferSize:(warm?24:64)*1024*1024});
  const enforceBudget=()=>{
   if(dead||!hls)return;
@@ -49,9 +50,10 @@ export function attachStream(video:HTMLVideoElement,url:string,onError:(message:
  budgetTimer=setInterval(enforceBudget,500);
  let networkRetries=0,mediaRetries=0;
  hls.on(Hls.Events.ERROR,(_,data)=>{if(!data.fatal||dead)return;const status=data.response?.code||0;reportPlayback('hls-error',String(data.details),status);
-  if(data.type===Hls.ErrorTypes.NETWORK_ERROR&&status!==401&&status!==403&&status!==404&&networkRetries<2){const attempt=++networkRetries;recoveryTimer=setTimeout(()=>{if(!dead&&loading){reportPlayback('network-retry',String(data.details),status);if(String(data.details).startsWith('manifest')){manifestReady=false;resume()}else hls!.startLoad(video.currentTime)}},attempt*1000);return}
+  const formatError=/Parsing|Incompatible|Codec/i.test(String(data.details));
+  if(data.type===Hls.ErrorTypes.NETWORK_ERROR&&!formatError&&status!==401&&status!==403&&status!==404&&networkRetries<2){const attempt=++networkRetries;recoveryTimer=setTimeout(()=>{if(!dead&&loading){reportPlayback('network-retry',String(data.details),status);if(String(data.details).startsWith('manifest')){manifestReady=false;resume()}else hls!.startLoad(video.currentTime)}},attempt*1000);return}
   if(data.type===Hls.ErrorTypes.MEDIA_ERROR&&mediaRetries++<1){reportPlayback('media-recovery',String(data.details),status);hls!.recoverMediaError();return}
-  onError(`视频加载失败（${data.details}${status?`，HTTP ${status}`:''}）`);hls!.stopLoad();
+  onError(`视频加载失败（${data.details}${status?`，HTTP ${status}`:''}）`,formatError?'format':data.type===Hls.ErrorTypes.NETWORK_ERROR?'network':'decode');hls!.stopLoad();
  });
  hls.loadSource(url);hls.attachMedia(video);return dispose;
 }
