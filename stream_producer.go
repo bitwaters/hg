@@ -24,6 +24,9 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 	if err != nil {
 		return "", err
 	}
+	if err = validateMediaPolicy(pb, stream); err != nil {
+		return "", err
+	}
 	if ffmpegPath() == "" {
 		return "", errors.New("未找到FFmpeg")
 	}
@@ -47,9 +50,19 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 		if !match {
 			continue
 		}
+		if e.active && e.abandoned && e.done != nil {
+			done := e.done
+			m.Unlock()
+			select {
+			case <-done:
+				return a.prepareStream(ctx, pb)
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
 		if e.streamErr == nil && e.active && !validFirstSegment(e.path) && e.ready != nil {
 			m.grantLocked(e, a)
-			m.confirmNextLocked(e, ctx)
+			m.confirmDemandLocked(e, a, ctx)
 			if prefixSeconds(ctx) == 0 {
 				e.wantFull = true
 			}
@@ -58,20 +71,13 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 				e.background = false
 				m.markDemandLocked(e, a)
 			}
-			ready, done, url := e.ready, e.done, e.record.Result.MediaURL
 			m.Unlock()
-			select {
-			case <-ready:
-				return url, nil
-			case <-done:
-				return "", errors.New("共享视频准备失败")
-			case <-ctx.Done():
-				return "", ctx.Err()
-			}
+			return a.waitStream(ctx, e)
+
 		}
 		if e.streamErr == nil && (e.record.Complete || e.active || e.record.PrefixSeconds > 0) && validFirstSegment(e.path) {
 			m.grantLocked(e, a)
-			m.confirmNextLocked(e, ctx)
+			m.confirmDemandLocked(e, a, ctx)
 			if e.owner != a {
 				m.metrics.SharedHits++
 			}
@@ -87,9 +93,8 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 				e.wantFull = true
 			}
 			if e.record.Complete || e.active || prefixSeconds(ctx) > 0 {
-				u := e.record.Result.MediaURL
 				m.Unlock()
-				return u, nil
+				return a.waitStream(ctx, e)
 			}
 			m.metrics.Promotions++
 			entry = e
@@ -139,9 +144,19 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 
 	m.grantLocked(entry, a)
 	entry.record.Asset = asset
-	entry.size = preparationReservation
+	entry.pin = time.Now().Add(90 * time.Second)
+	reservation := mediaReservation(pb, stream)
+	if !m.entryAdmissionLocked(ctx, entry.size, reservation, false) {
+		m.Unlock()
+		return "", errors.New("单集生产空间不足")
+	}
+	entry.size = reservation
 	m.transferReservationLocked(ctx)
 	entry.active = true
+	entry.abandoned = false
+	watch, _ := ctx.Value(watchKey{}).(string)
+	entry.managed = profilePattern.MatchString(watch)
+	m.confirmDemandLocked(entry, a, ctx)
 	entry.wantFull = prefixSeconds(ctx) == 0
 	entry.background, _ = ctx.Value(backgroundKey{}).(bool)
 	entry.nextDemand = nextDemand(ctx)
@@ -165,7 +180,11 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 	entry.cancel = cancel
 	entry.done = make(chan struct{})
 	done := entry.done
-	if err = writePackage(entry.path, *entry.record); err != nil {
+	_, recordErr := os.Stat(filepath.Join(entry.path, "record.json"))
+	if os.IsNotExist(recordErr) {
+		err = writePackage(entry.path, *entry.record)
+	}
+	if err != nil {
 		entry.active = false
 		cancel()
 		close(done)
@@ -173,31 +192,18 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 		return "", err
 	}
 	ready := make(chan struct{})
+	entry.readable = make(chan struct{})
 	entry.ready = ready
 	alreadyReady := validFirstSegment(entry.path)
 	if alreadyReady {
-		close(ready)
+		close(entry.readable)
 	}
+	m.reconcileDemandsLocked()
+	entry.produced = playlistSeconds(readPlaylist(entry.path))
 	m.Unlock()
-	go a.produceStream(producer, cancel, entry, pb, stream, prefixSeconds(ctx), ready, alreadyReady)
+	go a.produceStream(producer, cancel, entry, pb, stream, prefixSeconds(ctx), ready, false)
 	reportPreparation(ctx, "processing")
-	select {
-	case <-ready:
-		return entry.record.Result.MediaURL, nil
-	case <-ctx.Done():
-		cancel()
-		<-done
-		return "", ctx.Err()
-	case <-done:
-		m.Lock()
-		err := entry.streamErr
-		u := entry.record.Result.MediaURL
-		m.Unlock()
-		if err == nil {
-			return u, nil
-		}
-		return "", errors.New("渐进准备失败")
-	}
+	return a.waitStream(ctx, entry)
 }
 
 // Closed segments are immutable. A continuation generation must reproduce every
@@ -277,6 +283,12 @@ func playlistSeconds(s string) float64 {
 func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, entry *cachedMedia, pb *model.Playback, stream model.Stream, seconds int, ready chan struct{}, readyOnce bool) {
 	m := a.mediaCoordinator()
 	start := time.Now()
+	var releaseSource func()
+	defer func() {
+		if releaseSource != nil {
+			releaseSource()
+		}
+	}()
 	var productionErr error
 	complete := false
 	prefixReady := false
@@ -286,11 +298,15 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		_ = os.RemoveAll(stage)
 		m.Lock()
 		entry.active = false
+		if entry.abandoned && validFirstSegment(entry.path) && !complete {
+			prefixReady = true
+			productionErr = nil
+		}
 		entry.streamErr = productionErr
 		if complete {
 			entry.record.Complete = true
 			entry.record.PrefixSeconds = 0
-			removeInput(entry.path)
+			// Shared validated source blocks expire through input maintenance.
 		} else if prefixReady {
 			entry.record.Complete = false
 			entry.record.PrefixSeconds = max(1, int(playlistSeconds(readPlaylist(entry.path))))
@@ -329,11 +345,22 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		}
 		keyHex = k.Hex
 	}
-	input, err := newRangeInput(ctx, stream.URL, filepath.Join(entry.path, "input"), m.network)
+	input, releaseInput, err := a.sharedInput(ctx, entry.record.Asset, entry.path, stream.URL)
 	if err != nil {
 		productionErr = err
 		return
 	}
+	releaseSource = releaseInput
+	m.Lock()
+	desired := max(entry.size, min(maxPackageBytes, input.size*2+8<<20))
+	extra := desired - entry.size
+	if extra > 0 && !m.admitLocked(extra, entry.background) {
+		m.Unlock()
+		productionErr = errors.New("源文件大小超出可用生产空间")
+		return
+	}
+	entry.size = desired
+	m.Unlock()
 	input.observe = func(n int64, reused bool) {
 		m.Lock()
 		if reused {
@@ -356,6 +383,7 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 	}
 	proxy := input.server()
 	defer proxy.Close()
+	copyTracks = probeCopyTracks(ctx, input.dir, proxy.URL, keyHex)
 	for {
 		_ = os.RemoveAll(stage)
 		if productionErr = os.MkdirAll(stage, 0700); productionErr != nil {
@@ -364,13 +392,7 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		release, acquireErr := m.acquireProcessing(ctx, copyTracks, func() int {
 			m.Lock()
 			defer m.Unlock()
-			if !entry.background || entry.watched(time.Now()) {
-				return 0
-			}
-			if entry.nextDemand {
-				return 1
-			}
-			return 2
+			return m.entryPriorityLocked(entry)
 		})
 		if acquireErr != nil {
 			productionErr = acquireErr
@@ -381,7 +403,7 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		if keyHex != "" {
 			args = append(args, "-decryption_key", keyHex)
 		}
-		args = append(args, "-i", proxy.URL, "-map", "0:v:0", "-map", "0:a:0?", "-t", "600")
+		args = append(args, "-i", proxy.URL, "-map", "0:v:0", "-map", "0:a:0?")
 		if copyTracks {
 			args = append(args, "-c", "copy")
 		} else {
@@ -401,15 +423,19 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		ticker := time.NewTicker(80 * time.Millisecond)
 		verified := map[string]bool{}
 		stoppedPrefix := false
+		lastSizeCheck := time.Time{}
 		running := true
 		for running {
 			select {
 			case err = <-finished:
 				running = false
 			case <-ticker.C:
-				if packageSize(entry.path) > preparationReservation {
-					stop()
-					productionErr = errors.New("单集缓存超出预留空间")
+				if time.Since(lastSizeCheck) >= time.Second {
+					lastSizeCheck = time.Now()
+					if packageSize(stage) > maxPackageBytes/2 {
+						stop()
+						productionErr = errors.New("单集缓存超出预留空间")
+					}
 				}
 				if productionErr == nil {
 					playlist, e := publishSegments(stage, entry.path, verified)
@@ -418,6 +444,10 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 						stop()
 					} else if playlist != "" {
 						m.Lock()
+						entry.produced = playlistSeconds(playlist)
+						if validFirstSegment(entry.path) {
+							signalReadable(entry)
+						}
 						if !readyOnce && validFirstSegment(entry.path) && (seconds > 0 && !entry.wantFull || startupReady(playlistSeconds(playlist), time.Since(start).Seconds(), pb.DurationSeconds, strings.Contains(playlist, "#EXT-X-ENDLIST"))) {
 							readyOnce = true
 							entry.record.FirstMS = time.Since(start).Milliseconds()
@@ -471,11 +501,18 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 			productionErr = e
 			return
 		}
+		duration := playlistSeconds(playlist)
+		if duration > maxMediaDuration+1 || pb.DurationSeconds > 0 && duration+3 < float64(pb.DurationSeconds) {
+			productionErr = errors.New("视频时长校验失败，拒绝截断内容")
+			return
+		}
 		if !validFirstSegment(entry.path) || !strings.Contains(playlist, "#EXT-X-ENDLIST") || !validPackageSegments(entry.path, playlist) {
 			productionErr = errors.New("分段列表未完整生成")
 			return
 		}
 		m.Lock()
+		entry.produced = playlistSeconds(playlist)
+		signalReadable(entry)
 		if !readyOnce {
 			readyOnce = true
 			entry.record.FirstMS = time.Since(start).Milliseconds()

@@ -8,9 +8,10 @@ import (
 )
 
 type preparationProgress struct {
-	Stage      string `json:"stage"`
-	Downloaded int64  `json:"downloadedBytes,omitempty"`
-	Total      int64  `json:"totalBytes,omitempty"`
+	Media      *inspection `json:"media,omitempty"`
+	Stage      string      `json:"stage"`
+	Downloaded int64       `json:"downloadedBytes,omitempty"`
+	Total      int64       `json:"totalBytes,omitempty"`
 }
 type progressContextKey struct{}
 type progressCallback func(preparationProgress)
@@ -59,7 +60,7 @@ func (a *adapter) streamInspection(w http.ResponseWriter, r *http.Request, input
 	send(struct {
 		Type   string      `json:"type"`
 		Result *inspection `json:"result"`
-	}{"result", result})
+	}{"result", a.playbackStatus(result)})
 }
 
 type downloadCounter struct {

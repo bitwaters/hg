@@ -28,5 +28,13 @@ export class PlayerSlot {
  }
  reveal(){this.host.classList.add('is-active');this.host.inert=false;this.host.removeAttribute('aria-hidden')}
  conceal(){this.host.classList.remove('is-active');this.host.inert=true;this.host.setAttribute('aria-hidden','true')}
+ freeze(){
+  this.host.inert=true;this.host.setAttribute('aria-hidden','true');
+  if(this.stream.controllable){this.stream.setLoading(false);return}
+  if(this.host.querySelector('canvas')||!this.video.videoWidth)return;
+  const canvas=document.createElement('canvas'),scale=Math.min(1,Math.sqrt(1000000/(this.video.videoWidth*this.video.videoHeight)));
+  canvas.width=Math.max(1,Math.floor(this.video.videoWidth*scale));canvas.height=Math.max(1,Math.floor(this.video.videoHeight*scale));canvas.className='playback-frozen-frame';
+  try{canvas.getContext('2d')!.drawImage(this.video,0,0,canvas.width,canvas.height);this.host.append(canvas);this.stream()}catch{/* Keep the last native frame if capture is unavailable. */}
+ }
  stop(){if(this.stopped)return;this.stopped=true;this.video.pause();this.stream();this.art.destroy(true);this.host.remove()}
 }

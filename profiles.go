@@ -21,6 +21,7 @@ type browserProfile struct {
 	Used    time.Time `json:"used"`
 	Adapter *adapter  `json:"-"`
 	Active  int       `json:"-"`
+	Saved   time.Time `json:"-"`
 }
 type profileRegistry struct {
 	sync.Mutex
@@ -91,10 +92,16 @@ func (a *adapter) profileRequest(w http.ResponseWriter, r *http.Request, port in
 	}
 	p.Used = now
 	dir := filepath.Join(reg.dir, id)
-	err := os.MkdirAll(dir, 0700)
-	b, _ := json.Marshal(p)
-	if err == nil {
-		err = saveProfile(filepath.Join(dir, "profile.json"), b)
+	var err error
+	if p.Saved.IsZero() || now.Sub(p.Saved) >= time.Minute {
+		err = os.MkdirAll(dir, 0700)
+		b, _ := json.Marshal(p)
+		if err == nil {
+			err = saveProfile(filepath.Join(dir, "profile.json"), b)
+		}
+		if err == nil {
+			p.Saved = now
+		}
 	}
 	if err != nil {
 		reg.Unlock()
@@ -122,7 +129,8 @@ func (a *adapter) profileRequest(w http.ResponseWriter, r *http.Request, port in
 		writeJSON(w, 200, map[string]any{"independent": true, "recommendationSource": "官方客户端游客推荐", "feedbackSupported": false})
 		return
 	}
-	newHandler(child, port).ServeHTTP(w, r)
+	child.handlerOnce.Do(func() { child.handler = newHandler(child, port) })
+	child.handler.ServeHTTP(w, r)
 }
 
 func saveProfile(path string, data []byte) error {

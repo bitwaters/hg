@@ -38,33 +38,36 @@ type mediaProbe struct {
 	Error        string `json:"error,omitempty"`
 }
 type inspection struct {
-	Channel         string           `json:"channel"`
-	Guest           *guestDiagnostic `json:"guest,omitempty"`
-	SourceURL       string           `json:"sourceUrl"`
-	CheckedAt       string           `json:"checkedAt"`
-	Title           string           `json:"title"`
-	Intro           string           `json:"intro"`
-	Cover           string           `json:"cover,omitempty"`
-	SeriesID        string           `json:"seriesId"`
-	CurrentID       string           `json:"currentId"`
-	CurrentEpisode  int              `json:"currentEpisode"`
-	Total           int              `json:"total"`
-	Accessible      int              `json:"accessible"`
-	Protected       bool             `json:"protectedPlayback"`
-	LoginRequired   bool             `json:"loginRequired"`
-	Episodes        []episode        `json:"episodes"`
-	MediaType       string           `json:"mediaType,omitempty"`
-	DurationSeconds int              `json:"durationSeconds,omitempty"`
-	MediaURL        string           `json:"mediaUrl,omitempty"`
-	MediaSource     string           `json:"mediaSource,omitempty"`
-	Probe           *mediaProbe      `json:"probe,omitempty"`
-	Quality         string           `json:"quality,omitempty"`
-	Qualities       []string         `json:"qualities,omitempty"`
-	Fallback        bool             `json:"qualityFallback,omitempty"`
-	CacheHit        bool             `json:"cacheHit,omitempty"`
-	PreparationMS   int64            `json:"preparationMs,omitempty"`
-	State           string           `json:"state"`
-	Notes           []string         `json:"notes"`
+	StartupSafe        *bool            `json:"startupSafe,omitempty"`
+	ProductionComplete bool             `json:"productionComplete,omitempty"`
+	ProducedSeconds    float64          `json:"producedSeconds,omitempty"`
+	Channel            string           `json:"channel"`
+	Guest              *guestDiagnostic `json:"guest,omitempty"`
+	SourceURL          string           `json:"sourceUrl"`
+	CheckedAt          string           `json:"checkedAt"`
+	Title              string           `json:"title"`
+	Intro              string           `json:"intro"`
+	Cover              string           `json:"cover,omitempty"`
+	SeriesID           string           `json:"seriesId"`
+	CurrentID          string           `json:"currentId"`
+	CurrentEpisode     int              `json:"currentEpisode"`
+	Total              int              `json:"total"`
+	Accessible         int              `json:"accessible"`
+	Protected          bool             `json:"protectedPlayback"`
+	LoginRequired      bool             `json:"loginRequired"`
+	Episodes           []episode        `json:"episodes"`
+	MediaType          string           `json:"mediaType,omitempty"`
+	DurationSeconds    int              `json:"durationSeconds,omitempty"`
+	MediaURL           string           `json:"mediaUrl,omitempty"`
+	MediaSource        string           `json:"mediaSource,omitempty"`
+	Probe              *mediaProbe      `json:"probe,omitempty"`
+	Quality            string           `json:"quality,omitempty"`
+	Qualities          []string         `json:"qualities,omitempty"`
+	Fallback           bool             `json:"qualityFallback,omitempty"`
+	CacheHit           bool             `json:"cacheHit,omitempty"`
+	PreparationMS      int64            `json:"preparationMs,omitempty"`
+	State              string           `json:"state"`
+	Notes              []string         `json:"notes"`
 }
 type pageData struct {
 	Protected bool   `json:"protectedPlayback"`
@@ -91,6 +94,8 @@ type pageData struct {
 }
 
 type adapter struct {
+	handlerOnce     sync.Once
+	handler         http.Handler
 	prepare         func(context.Context, string, int) (*inspection, error)
 	profileID       string
 	profilePath     string

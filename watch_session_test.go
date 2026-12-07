@@ -159,12 +159,12 @@ func TestQueuedNextRemainsProtectedBeyondInitialPin(t *testing.T) {
 	e.cancel = cancel
 	e.pin = time.Now().Add(-time.Minute)
 	m.watching = map[string]*watchSession{"live": {owner: a, series: series, episode: 1, next: 2, until: time.Now().Add(time.Minute)}}
-	m.cleanLocked(0)
+	testSweep(m, 0)
 	if ctx.Err() != nil {
 		t.Fatal("live queued next canceled when startup pin expired")
 	}
 	delete(m.watching, "live")
-	m.cleanLocked(0)
+	testSweep(m, 0)
 	if ctx.Err() == nil {
 		t.Fatal("abandoned producer did not cancel")
 	}

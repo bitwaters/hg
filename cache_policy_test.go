@@ -45,7 +45,7 @@ func TestTTLAndHeartbeatDoNotInventPopularity(t *testing.T) {
 	a, m := testCache(t)
 	e := cacheEntry(t, m, "prefix", packageRecord{PrefixSeconds: 10}, 31*time.Minute)
 	e.owner = a
-	m.cleanLocked(0)
+	testSweep(m, 0)
 	if m.files[e.token] != nil {
 		t.Fatal("expired below watermark retained")
 	}
@@ -62,24 +62,24 @@ func TestTTLAndHeartbeatDoNotInventPopularity(t *testing.T) {
 	if !e.used.Equal(before) || e.hits != 0 || !e.demand.IsZero() {
 		t.Fatal("heartbeat created heat")
 	}
-	m.cleanLocked(0)
+	testSweep(m, 0)
 	if m.files[e.token] == nil {
 		t.Fatal("ordinary 24h TTL shortened")
 	}
 	e.leases = nil
 	e.used = time.Now().Add(-25 * time.Hour)
-	m.cleanLocked(0)
+	testSweep(m, 0)
 	if m.files[e.token] != nil {
 		t.Fatal("expired full retained")
 	}
 	hot := cacheEntry(t, m, "hot", packageRecord{Complete: true}, 48*time.Hour)
 	hot.hits = 3
-	m.cleanLocked(0)
+	testSweep(m, 0)
 	if m.files[hot.token] == nil {
 		t.Fatal("hot 72h cache expired early")
 	}
 	partial := cacheEntry(t, m, "partial", packageRecord{}, 61*time.Minute)
-	m.cleanLocked(0)
+	testSweep(m, 0)
 	if m.files[partial.token] != nil {
 		t.Fatal("partial input never expires")
 	}
@@ -88,18 +88,18 @@ func TestFailedDeletionAndReadersKeepAccounting(t *testing.T) {
 	_, m := testCache(t)
 	e := cacheEntry(t, m, "failed", packageRecord{Complete: true}, 25*time.Hour)
 	m.removePath = func(string) error { return errors.New("disk failure") }
-	m.cleanLocked(0)
+	testSweep(m, 0)
 	if m.files[e.token] == nil || m.usageLocked() != 100 || e.evicting {
 		t.Fatal("failed delete credited space")
 	}
 	m.removePath = nil
 	e.readers = 1
-	m.cleanLocked(0)
+	testSweep(m, 0)
 	if m.files[e.token] == nil {
 		t.Fatal("active reader evicted")
 	}
 	e.readers = 0
-	m.cleanLocked(0)
+	testSweep(m, 0)
 	if m.usageLocked() != 0 {
 		t.Fatal("successful delete not credited")
 	}
@@ -111,18 +111,18 @@ func TestPressureCleansAt24To21AndProtectsLeases(t *testing.T) {
 		e.size = 6 * GiB
 	}
 	m.files["a"].leases = map[string]time.Time{"active": time.Now().Add(time.Minute)}
-	if !m.cleanLocked(0) || m.usageLocked() > 21*GiB || m.files["a"] == nil {
+	if !testSweep(m, 0) || m.usageLocked() > 21*GiB || m.files["a"] == nil {
 		t.Fatal(m.usageLocked())
 	}
 }
 func TestDiskAdmissionAndReservationTransfer(t *testing.T) {
 	_, m := testCache(t)
-	m.freeSpace = func(string) (int64, error) { return 4 * GiB, nil }
-	if m.admitLocked(100, true) || !m.admitLocked(100, false) {
-		t.Fatal("5GB/3GB rules not enforced")
+	m.freeSpace = func(string) (int64, error) { return 4 * GB, nil }
+	if testAdmission(m, 100, true) || !testAdmission(m, 100, false) {
+		t.Fatal("4GB/3GB rules not enforced")
 	}
 	m.freeSpace = func(string) (int64, error) { return 2 * GiB, nil }
-	if m.admitLocked(100, false) {
+	if testAdmission(m, 100, false) {
 		t.Fatal("critical disk admitted producer")
 	}
 	ticket := &reservationTicket{remaining: preparationReservation}
@@ -260,4 +260,15 @@ func TestForegroundJoinsInFlightPrefixWithoutCancelling(t *testing.T) {
 	if !promoted || calls != 1 {
 		t.Fatal("same source started twice", promoted, calls)
 	}
+}
+
+func testSweep(m *mediaCoordinator, need int64) bool {
+	m.Lock()
+	defer m.Unlock()
+	return m.cleanLocked(need)
+}
+func testAdmission(m *mediaCoordinator, need int64, bg bool) bool {
+	m.Lock()
+	defer m.Unlock()
+	return m.admitLocked(need, bg)
 }

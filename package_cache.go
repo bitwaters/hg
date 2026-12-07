@@ -10,6 +10,7 @@ import (
 func (a *adapter) restorePackages() {
 	m := a.mediaCoordinator()
 	_ = os.MkdirAll(m.dir, 0700)
+	m.restoreInputs()
 	files, _ := os.ReadDir(m.dir)
 	for _, f := range files {
 		path := filepath.Join(m.dir, f.Name())
@@ -29,11 +30,21 @@ func (a *adapter) restorePackages() {
 			continue
 		}
 		expected := "/api/media/" + f.Name() + "/index.m3u8"
+		mp4 := record.Result.MediaType == "mp4" && strings.HasSuffix(record.Asset, "/mp4")
+		if mp4 {
+			expected = "/api/media/" + f.Name()
+		}
 		if record.Result.MediaURL != expected {
 			_ = os.RemoveAll(path)
 			continue
 		}
-		if record.Complete {
+		if record.Complete && mp4 {
+			if stat, err := os.Stat(filepath.Join(path, "output.mp4")); err != nil || stat.Size() == 0 {
+				_ = os.RemoveAll(path)
+				continue
+			}
+		}
+		if record.Complete && !mp4 {
 			b, _ := os.ReadFile(filepath.Join(path, "index.m3u8"))
 			if !validFirstSegment(path) || !strings.Contains(string(b), "#EXT-X-ENDLIST") || !validPackageSegments(path, string(b)) {
 				_ = os.RemoveAll(path)
@@ -45,7 +56,7 @@ func (a *adapter) restorePackages() {
 			record.PrefixSeconds = 0
 		}
 		size := packageSize(path)
-		if size > preparationReservation {
+		if size > maxPackageBytes {
 			_ = os.RemoveAll(path)
 			continue
 		}
@@ -73,6 +84,9 @@ func (a *adapter) bindPackages() {
 			if e.record.Complete {
 				r := e.record.Result
 				a.mediaFiles[token] = e.path
+				if e.record.Result.MediaType == "mp4" {
+					a.mediaFiles[token] = filepath.Join(e.path, "output.mp4")
+				}
 				a.guestResults[e.record.Key] = &r
 			}
 		}

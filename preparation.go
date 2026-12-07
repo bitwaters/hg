@@ -65,7 +65,7 @@ func playableStreams(pb *model.Playback) *model.Playback {
 	v.Streams = nil
 	for _, s := range pb.Streams {
 		u, e := url.Parse(s.URL)
-		if e == nil && allowedCDN(u) && !s.HLS && !s.Dash && pb.AudioURL == "" && s.Size <= maxMediaBytes {
+		if e == nil && allowedCDN(u) && !s.HLS && !s.Dash && pb.AudioURL == "" {
 			v.Streams = append(v.Streams, s)
 		}
 	}
@@ -120,11 +120,17 @@ type preparationJob struct {
 	err      error
 }
 type cachedMedia struct {
+	writeMu       sync.Mutex
 	owner         *adapter
 	token, path   string
 	used, pin     time.Time
 	record        *packageRecord
 	active        bool
+	managed       bool
+	abandoned     bool
+	produced      float64
+	readable      chan struct{}
+	dirty         bool
 	background    bool
 	nextDemand    bool
 	watch         string
@@ -150,18 +156,20 @@ type cachedMedia struct {
 type mediaCoordinator struct {
 	sync.Mutex
 	jobs            map[string]*preparationJob
-	gate            chan struct{}
-	nextGate        chan struct{}
+	setupQueue      *priorityQueue
+	remuxQueue      *priorityQueue
 	files           map[string]*cachedMedia
+	inputs          map[string]*sourceEntry
+	conversions     map[string]*sourceEntry
 	reserved        int64
 	dir             string
 	network         chan struct{}
-	remux           chan struct{}
 	policy          cachePolicy
 	freeSpace       func(string) (int64, error)
 	removePath      func(string) error
 	warming         map[string]*warmSession
 	watching        map[string]*watchSession
+	sessionVersions map[string]sessionVersion
 	processingQueue *priorityQueue
 	warmActive      int
 	foregroundUntil time.Time
@@ -171,13 +179,13 @@ type mediaCoordinator struct {
 	metrics         cacheMetrics
 }
 
-const mediaBudget int64 = 26 << 30
-const preparationReservation int64 = 3 * maxMediaBytes
+const mediaBudget int64 = 26 * GB
+const preparationReservation int64 = 96 << 20
 
 func (a *adapter) mediaCoordinator() *mediaCoordinator {
 	a.coordinatorOnce.Do(func() {
 		if a.coordinator == nil {
-			a.coordinator = &mediaCoordinator{jobs: map[string]*preparationJob{}, gate: make(chan struct{}, 2), files: map[string]*cachedMedia{}, dir: filepath.Join(".cache", "media"), network: make(chan struct{}, 4), remux: make(chan struct{}, 1)}
+			a.coordinator = &mediaCoordinator{jobs: map[string]*preparationJob{}, files: map[string]*cachedMedia{}, dir: filepath.Join(".cache", "media"), network: make(chan struct{}, 4)}
 		}
 	})
 	return a.coordinator
@@ -202,6 +210,9 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 	m := a.mediaCoordinator()
 	m.Lock()
 	watch, _ := ctx.Value(watchKey{}).(string)
+	if !bg && profilePattern.MatchString(watch) {
+		m.ensureIntentLocked(a, watch, page, n, requestedQuality(ctx))
+	}
 	next := bg && m.isNextLocked(a, watch, page, n)
 	ctx = context.WithValue(ctx, nextDemandKey{}, next)
 	if !bg {
@@ -281,24 +292,10 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 			start := time.Now()
 			var result *inspection
 			var err error
-			// At most one next-demand resolver occupies a setup slot. The
-			// second setup slot remains available for actual foreground work.
-			if next {
-				m.Lock()
-				if m.nextGate == nil {
-					m.nextGate = make(chan struct{}, 1)
-				}
-				nextGate := m.nextGate
-				m.Unlock()
-				select {
-				case nextGate <- struct{}{}:
-					defer func() { <-nextGate }()
-				case <-worker.Done():
-					err = worker.Err()
-				}
-			}
-			select {
-			case m.gate <- struct{}{}:
+			release, setupErr := m.acquireSetup(worker, func() int { m.Lock(); defer m.Unlock(); return m.jobPriorityLocked(a, job) })
+			if setupErr != nil {
+				err = setupErr
+			} else {
 				if worker.Err() != nil {
 					err = worker.Err()
 				} else {
@@ -325,10 +322,9 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 						m.Unlock()
 					}
 				}
-				<-m.gate
-			case <-worker.Done():
-				err = worker.Err()
+				release()
 			}
+
 			if result != nil {
 				copy := *result
 				copy.PreparationMS = time.Since(start).Milliseconds()
@@ -348,6 +344,7 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 	}
 	j.waiters++
 	m.Unlock()
+	m.notifyQueues()
 	defer func() {
 		m.Lock()
 		j.waiters--
@@ -446,7 +443,7 @@ func (a *adapter) serveLease(w http.ResponseWriter, r *http.Request) {
 		if len(e.leases) == 0 && !e.demand.IsZero() {
 			e.recentUntil = time.Now().Add(2 * time.Hour)
 		}
-		if len(e.leases) == 0 && e.active && e.background && e.cancel != nil {
+		if len(e.leases) == 0 && e.active && e.background && !m.entryDemandLocked(e) && e.cancel != nil {
 			e.cancel()
 		}
 	} else {
@@ -472,7 +469,6 @@ func (a *adapter) serveLease(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	m.persistEntryLocked(e)
-	m.cleanLocked(0)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
@@ -482,13 +478,17 @@ func (a *adapter) cleanOrphanMedia() { a.restorePackages() }
 // Maintenance also runs when the browser is closed and no API requests arrive.
 func (a *adapter) startCacheMaintenance() {
 	go func() {
-		ticker := time.NewTicker(time.Minute)
+		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for range ticker.C {
 			m := a.mediaCoordinator()
 			m.Lock()
+			m.reconcileDemandsLocked()
+			m.cleanInputsLocked()
 			m.cleanLocked(0)
+			m.flushDirtyLocked()
 			m.Unlock()
+			m.notifyQueues()
 		}
 	}()
 }
@@ -516,7 +516,7 @@ func (a *adapter) cachedPlaybackContextLocked(ctx context.Context, page string, 
 		return nil
 	}
 	if e := a.coordinator.files[token]; e != nil {
-		a.coordinator.confirmNextLocked(e, ctx)
+		a.coordinator.confirmDemandLocked(e, a, ctx)
 		if e.record != nil && !e.record.Complete && !e.active && e.record.PrefixSeconds > 0 && prefixSeconds(ctx) == 0 && e.resume != nil && e.streamErr == nil {
 			e.pin = time.Now().Add(90 * time.Second)
 			if !e.promoting {
@@ -553,7 +553,7 @@ func (a *adapter) cachedPlaybackContextLocked(ctx context.Context, page string, 
 				}()
 			}
 		}
-		if e.streamErr != nil || e.evicting || e.record != nil && !e.record.Complete && (prefixSeconds(ctx) == 0 && !e.promoting && (!e.active || !e.wantFull)) {
+		if e.streamErr != nil || e.evicting || e.abandoned || e.record != nil && !e.record.Complete && (prefixSeconds(ctx) == 0 && !e.promoting && (!e.active || !e.wantFull)) {
 			return nil
 		}
 		bg, _ := ctx.Value(backgroundKey{}).(bool)
@@ -587,6 +587,7 @@ func (a *adapter) stopMediaWork() {
 	m.Unlock()
 	timer := time.NewTimer(4 * time.Second)
 	defer timer.Stop()
+	defer func() { m.Lock(); m.flushDirtyLocked(); m.Unlock() }()
 	for _, ch := range done {
 		select {
 		case <-ch:

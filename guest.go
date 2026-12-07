@@ -118,9 +118,15 @@ func (a *adapter) inspectGuestRaw(parent context.Context, input string, number i
 	defer cancel()
 	reportPreparation(ctx, "queued")
 	a.playOnce.Do(func() { a.playSlot = make(chan struct{}, 1) })
+	slotHeld := false
 	select {
 	case a.playSlot <- struct{}{}:
-		defer func() { <-a.playSlot }()
+		slotHeld = true
+		defer func() {
+			if slotHeld {
+				<-a.playSlot
+			}
+		}()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -191,6 +197,8 @@ func (a *adapter) inspectGuestRaw(parent context.Context, input string, number i
 	if pb == nil {
 		return fail(sdk.ErrAnonymousLimited)
 	}
+	<-a.playSlot
+	slotHeld = false
 	r.Protected = pb.Protected
 	for _, s := range pb.Streams {
 		u, _ := url.Parse(s.URL)
@@ -212,6 +220,7 @@ func (a *adapter) inspectGuestRaw(parent context.Context, input string, number i
 		return r, nil
 	}
 	r.MediaURL = media
+	r.DurationSeconds = pb.DurationSeconds
 	if strings.HasSuffix(media, ".m3u8") {
 		r.MediaType = "hls"
 		r.DurationSeconds = pb.DurationSeconds
@@ -227,7 +236,7 @@ func (a *adapter) inspectGuestRaw(parent context.Context, input string, number i
 	if a.guestResults == nil {
 		a.guestResults = map[string]*inspection{}
 	}
-	a.guestResults[cacheKey] = r
+	a.guestResults[cacheKey] = playbackTicket(r)
 	return r, nil
 }
 

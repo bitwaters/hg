@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"io"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,7 +18,7 @@ import (
 	"github.com/beilunyang/openhongguo/sdk/model"
 )
 
-const maxMediaBytes = 80 << 20
+const maxMediaBytes = 512 << 20
 
 func ffmpegPath() string {
 	if p := os.Getenv("FFMPEG"); p != "" {
@@ -38,137 +38,158 @@ func allowedCDN(u *url.URL) bool {
 	return u != nil && u.Scheme == "https" && u.User == nil && u.Port() == "" && strings.HasSuffix(u.Hostname(), ".qznovelvod.com")
 }
 func (a *adapter) prepareMP4(ctx context.Context, pb *model.Playback) (string, error) {
-	m := a.mediaCoordinator()
-	// The rare legacy fallback shares the CPU/network budget with HLS producers.
-	rank := 0
-	if bg, _ := ctx.Value(backgroundKey{}).(bool); bg {
-		rank = 2
-		if nextDemand(ctx) {
-			rank = 1
-		}
+	stream, err := selectPlayback(pb, requestedQuality(ctx))
+	if err != nil {
+		return "", err
 	}
-	release, err := m.acquireProcessing(ctx, false, func() int { return rank })
+	if err = validateMediaPolicy(pb, stream); err != nil {
+		return "", err
+	}
+	if ffmpegPath() == "" {
+		return "", errors.New("未找到FFmpeg")
+	}
+	identity, _ := ctx.Value(mediaIdentityKey{}).(mediaIdentity)
+	q, choices, fallback := playbackChoices(pb, requestedQuality(ctx))
+	asset := canonicalMediaKey(pb.VideoID, pb.EpisodeID, q, stream.Codec)
+	if pb.VideoID == "" && pb.EpisodeID == "" {
+		asset = canonicalMediaKey(identity.Series+strconv.Itoa(identity.Episode), "", q, stream.Codec)
+	}
+	m := a.mediaCoordinator()
+	releaseConversion, err := m.acquireConversion(ctx, asset+"/mp4")
+	if err != nil {
+		return "", err
+	}
+	defer releaseConversion()
+	var input *rangeInput
+	var hlsPath string
+	var deferReaders []*cachedMedia
+	defer func() {
+		m.Lock()
+		for _, e := range deferReaders {
+			e.readers--
+		}
+		m.Unlock()
+	}()
+	lookup := func() string {
+		for _, e := range m.files {
+			if e.evicting || e.record == nil || !e.record.Complete {
+				continue
+			}
+			if e.record.Asset == asset+"/mp4" {
+				m.grantLocked(e, a)
+				m.confirmDemandLocked(e, a, ctx)
+				return e.record.Result.MediaURL
+			}
+			if e.record.Asset == asset && e.streamErr == nil && hlsPath == "" {
+				hlsPath = e.path
+				e.readers++
+				deferReader := e
+				deferReaders = append(deferReaders, deferReader)
+			}
+		}
+		return ""
+	}
+	m.Lock()
+	existing := lookup()
+	m.Unlock()
+	if existing != "" {
+		return existing, nil
+	}
+	if hlsPath == "" {
+		var releaseInput func()
+		input, releaseInput, err = a.sharedInput(ctx, asset, "", stream.URL)
+		if err != nil {
+			return "", err
+		}
+		defer releaseInput()
+	}
+	m.Lock()
+	if existing = lookup(); existing != "" {
+		m.Unlock()
+		return existing, nil
+	}
+	reservation := mediaReservation(pb, stream)
+	if !m.entryAdmissionLocked(ctx, 0, reservation, false) {
+		m.Unlock()
+		return "", errors.New("视频缓存空间不足")
+	}
+	token := randomToken()
+	dir := filepath.Join(m.dir, token)
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		m.Unlock()
+		return "", err
+	}
+	e := &cachedMedia{owner: a, token: token, path: dir, size: reservation, used: time.Now(), active: true, done: make(chan struct{}), pin: time.Now().Add(90 * time.Second)}
+	e.record = &packageRecord{Owner: a.profileID, Key: fmt.Sprintf("%s/%d/%s/mp4", identity.Series, identity.Episode, q), Asset: asset + "/mp4", Used: e.used, Result: inspection{SeriesID: identity.Series, CurrentEpisode: identity.Episode, MediaURL: "/api/media/" + token, MediaType: "mp4", DurationSeconds: pb.DurationSeconds, Quality: q, Qualities: choices, Fallback: fallback, State: "media_ready", Notes: []string{}}}
+	work, cancel := context.WithCancel(ctx)
+	e.cancel = cancel
+	m.files[token] = e
+	m.transferReservationLocked(ctx)
+	m.grantLocked(e, a)
+	m.confirmDemandLocked(e, a, ctx)
+	m.Unlock()
+	success := false
+	defer func() {
+		cancel()
+		size := packageSize(dir)
+		m.Lock()
+		e.active = false
+		e.size = size
+		if success {
+			e.record.Complete = true
+			m.persistEntryLocked(e)
+		} else {
+			e.streamErr = errors.New("备用播放准备失败")
+			e.pin = time.Time{}
+		}
+		close(e.done)
+		m.Unlock()
+	}()
+	source := filepath.Join(hlsPath, "index.m3u8")
+	copyTracks := hlsPath != ""
+	var key string
+	var closeProxy func()
+	if !copyTracks {
+		proxy := input.server()
+		closeProxy = proxy.Close
+		defer closeProxy()
+		source = proxy.URL
+		if pb.Protected {
+			k, err := sdk.ContentKey(pb)
+			if err != nil {
+				return "", errors.New("媒体材料无法处理")
+			}
+			key = k.Hex
+		}
+		copyTracks = probeCopyTracks(work, input.dir, source, key)
+	}
+	release, err := m.acquireProcessing(work, copyTracks, func() int { m.Lock(); defer m.Unlock(); return m.entryPriorityLocked(e) })
 	if err != nil {
 		return "", err
 	}
 	defer release()
-	select {
-	case m.network <- struct{}{}:
-		defer func() { <-m.network }()
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
-	bin := ffmpegPath()
-	if bin == "" {
-		return "", errors.New("已取得播放模型，但未找到 FFmpeg。请安装 FFmpeg 或设置 FFMPEG 为可执行文件路径。")
-	}
-	stream, err := selectPlayback(pb, requestedQuality(ctx))
-	if err != nil {
-		return "", errors.New("播放模型没有可用视频流")
-	}
-	u, err := url.Parse(stream.URL)
-	if err != nil || !allowedCDN(u) || stream.HLS || stream.Dash || pb.AudioURL != "" {
-		return "", errors.New("当前最小框架仅支持已核实官方 CDN 的单文件 MP4 流")
-	}
-	var key string
-	if pb.Protected {
-		k, e := sdk.ContentKey(pb)
-		if e != nil {
-			return "", errors.New("SDK 无法处理当前播放模型的加密材料")
-		}
-		key = k.Hex
-	}
-	dir := filepath.Join(".cache", "media")
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return "", errors.New("无法创建媒体缓存")
-	}
-	in, err := os.CreateTemp(dir, "input-*.mp4")
-	if err != nil {
-		return "", errors.New("无法创建媒体临时文件")
-	}
-	defer os.Remove(in.Name())
-	defer in.Close()
-	client := &http.Client{Timeout: 50 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 3 || !allowedCDN(req.URL) {
-			return errors.New("CDN 重定向不在已核实域名范围内")
-		}
-		return nil
-	}}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, stream.URL, nil)
-	reportPreparation(ctx, "downloading")
-	res, err := client.Do(req)
-	if err != nil {
-		return "", errors.New("官方 CDN 视频下载失败")
-	}
-	defer res.Body.Close()
-	if res.StatusCode != 200 {
-		return "", errors.New("官方 CDN 拒绝视频下载")
-	}
-	if res.ContentLength > maxMediaBytes {
-		return "", errors.New("视频超过 80 MiB 验证上限")
-	}
-	counter := &downloadCounter{ctx: ctx, total: res.ContentLength}
-	n, err := io.Copy(in, io.TeeReader(io.LimitReader(res.Body, maxMediaBytes+1), counter))
-	if err != nil {
-		return "", errors.New("读取 CDN 视频失败")
-	}
-	if n > maxMediaBytes {
-		return "", errors.New("视频超过 80 MiB 验证上限")
-	}
-	counter.report()
-	if err = in.Close(); err != nil {
-		return "", errors.New("媒体临时文件写入失败")
-	}
-	token := randomToken()
-	out := filepath.Join(dir, token+".mp4")
-	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-protocol_whitelist", "file,pipe,crypto"}
+	out := filepath.Join(dir, "output.mp4")
+	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-protocol_whitelist", "file,http,tcp,crypto"}
 	if key != "" {
 		args = append(args, "-decryption_key", key)
 	}
-	args = append(args, "-i", in.Name(), "-map", "0:v:0", "-map", "0:a:0?", "-t", "600")
-	baseArgs := append([]string{}, args...)
-	probeArgs := []string{"-hide_banner", "-nostdin"}
-	if key != "" {
-		probeArgs = append(probeArgs, "-decryption_key", key)
-	}
-	probeArgs = append(probeArgs, "-i", in.Name())
-	probe, _ := exec.CommandContext(ctx, bin, probeArgs...).CombinedOutput()
-	metadata := string(probe)
-	copyTracks := strings.Contains(metadata, "Video: h264") && !strings.Contains(metadata, "10le") && !strings.Contains(metadata, "12le") && (!strings.Contains(metadata, "Audio:") || strings.Contains(metadata, "Audio: aac"))
+	args = append(args, "-i", source, "-map", "0:v:0", "-map", "0:a:0?")
 	if copyTracks {
 		args = append(args, "-c", "copy")
 	} else {
 		args = append(args, transcodeOptions()...)
 	}
-	args = append(args, "-movflags", "+faststart", "-fs", "83886080", out)
-	// Do not log argv or stderr: media processors can repeat signed URLs or key material.
-	cmd := exec.CommandContext(ctx, bin, args...)
+	args = append(args, "-movflags", "+faststart", "-fs", strconv.FormatInt(maxPackageBytes/2, 10), out)
 	reportPreparation(ctx, "processing")
-	err = cmd.Run()
-	if err != nil && copyTracks && ctx.Err() == nil {
-		args = append(append(append([]string{}, baseArgs...), transcodeOptions()...), "-movflags", "+faststart", "-fs", "83886080", out)
-		err = exec.CommandContext(ctx, bin, args...).Run()
+	if err = exec.CommandContext(work, ffmpegPath(), args...).Run(); err != nil {
+		return "", errors.New("备用视频处理失败")
 	}
-	if err != nil {
-		os.Remove(out)
-		return "", errors.New("本地视频处理失败（FFmpeg）；请确认二进制及编码支持，或重试")
+	info, _ := exec.CommandContext(work, ffmpegPath(), "-hide_banner", "-i", out).CombinedOutput()
+	if pb.DurationSeconds > 0 && !completeMP4Duration(string(info), pb.DurationSeconds) {
+		return "", errors.New("备用视频未完整生成，拒绝交付截断文件")
 	}
-	if pb.DurationSeconds > 0 {
-		info, _ := exec.CommandContext(ctx, bin, "-hide_banner", "-i", out).CombinedOutput()
-		if !completeMP4Duration(string(info), min(pb.DurationSeconds, 600)) {
-			_ = os.Remove(out)
-			return "", errors.New("备用视频未完整生成，拒绝交付截断文件")
-		}
-	}
-	if err = os.Chmod(out, 0600); err != nil {
-		os.Remove(out)
-		return "", errors.New("无法设置媒体缓存权限")
-	}
-	if err = a.registerMedia(token, out); err != nil {
-		os.Remove(out)
-		return "", errors.New("缓存登记失败")
-	}
-	return "/api/media/" + token, nil
+	success = true
+	return e.record.Result.MediaURL, nil
 }
 func (a *adapter) serveMedia(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {

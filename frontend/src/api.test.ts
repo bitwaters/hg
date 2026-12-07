@@ -24,3 +24,12 @@ test('old JSON responses work and aborted pending reads are released', async () 
   const pending = readPreparation(new Response(stream, { headers: { 'content-type': 'application/x-ndjson' } }), controller.signal, () => {});
   controller.abort(); await assert.rejects(pending, { name: 'AbortError' }); assert.equal(cancelled, true);
 });
+test('readable preview is delivered while preparation is still pending',async()=>{
+ let streamController!:ReadableStreamDefaultController<Uint8Array>;let settled=false;let preview=false;
+ const stream=new ReadableStream<Uint8Array>({start(c){streamController=c}});
+ const promise=readPreparation(new Response(stream,{headers:{'content-type':'application/x-ndjson'}}),signal(),p=>{preview=p.media?.startupSafe===false}).finally(()=>{settled=true});
+ const emit=(value:unknown)=>streamController.enqueue(new TextEncoder().encode(JSON.stringify(value)+'\n'));
+ emit({type:'progress',progress:{stage:'processing',media:{state:'media_ready',mediaUrl:'/api/media/early/index.m3u8',startupSafe:false}}});
+ await new Promise(resolve=>setTimeout(resolve,0));assert.equal(preview,true);assert.equal(settled,false);
+ emit({type:'result',result:{state:'media_ready',mediaUrl:'/api/media/early/index.m3u8',startupSafe:true}});streamController.close();assert.equal((await promise).startupSafe,true);
+});

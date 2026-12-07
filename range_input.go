@@ -86,6 +86,16 @@ func (p *rangeInput) block(index int64) ([]byte, error) {
 		return nil, io.EOF
 	}
 	path := filepath.Join(p.dir, fmt.Sprintf("%06d.chunk", index))
+	if f, e := os.Open(filepath.Join(p.dir, "whole.mp4")); e == nil {
+		defer f.Close()
+		b := make([]byte, end-start+1)
+		if _, e = f.ReadAt(b, start); e == nil {
+			if p.observe != nil {
+				p.observe(int64(len(b)), true)
+			}
+			return b, nil
+		}
+	}
 	if b, e := os.ReadFile(path); e == nil && int64(len(b)) == end-start+1 {
 		if p.observe != nil {
 			p.observe(int64(len(b)), true)
@@ -110,6 +120,33 @@ func (p *rangeInput) block(index int64) ([]byte, error) {
 		return nil, errors.New("分块下载失败")
 	}
 	defer res.Body.Close()
+	if res.StatusCode == 200 && res.ContentLength == p.size {
+		temp := filepath.Join(p.dir, "whole.mp4.part")
+		f, err := os.OpenFile(temp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+		if err != nil {
+			return nil, err
+		}
+		n, err := io.Copy(f, io.LimitReader(res.Body, p.size+1))
+		closeErr := f.Close()
+		if err != nil || closeErr != nil || n != p.size {
+			_ = os.Remove(temp)
+			return nil, errors.New("完整源文件下载失败")
+		}
+		if err = os.Rename(temp, filepath.Join(p.dir, "whole.mp4")); err != nil {
+			return nil, err
+		}
+		if p.observe != nil {
+			p.observe(n, false)
+		}
+		f, err = os.Open(filepath.Join(p.dir, "whole.mp4"))
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		b := make([]byte, end-start+1)
+		_, err = f.ReadAt(b, start)
+		return b, err
+	}
 	if res.StatusCode != 206 || res.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", start, end, p.size) {
 		return nil, errors.New("CDN不支持已验证的Range读取")
 	}

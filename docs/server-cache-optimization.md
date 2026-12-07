@@ -1,3 +1,5 @@
+> 历史设计与验收记录；当前行为和参数以[统一播放、生产与缓存](unified-playback-pipeline.md)为准。
+
 > 本文记录此前方案。当前有效的观看优先调度、双槽连播和缓存预算见 [watch-session-playback.md](watch-session-playback.md)。
 
 # 服务器缓存优化

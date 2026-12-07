@@ -117,6 +117,7 @@ func newHandler(a *adapter, port int) http.Handler {
 	mux.HandleFunc("/api/cache-status", a.serveCacheStatus)
 	mux.HandleFunc("/api/prewarm", a.servePrewarm)
 	mux.HandleFunc("/api/watch-session", a.serveWatchSession)
+	mux.HandleFunc("/api/playback/session", a.servePlaybackSession)
 	mux.HandleFunc("/api/playback-metrics", a.servePlaybackMetrics)
 	mux.HandleFunc("/api/playback-events", a.servePlaybackEvents)
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
@@ -182,7 +183,11 @@ func newHandler(a *adapter, port int) http.Handler {
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Cache-Control", "no-store")
+		if strings.HasPrefix(r.URL.Path, "/assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; media-src 'self' blob: https://hongguoduanju.com; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'")
 		if a.profileID == "" && strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/health" {
 			a.profileRequest(w, r, port)
