@@ -22,3 +22,8 @@ test('initial appended burst does not inflate startup throughput',()=>{
  const p=new StartupProbe();p.observe(0,0,1);p.observe(100,2,1);const n=p.observe(1900,4,1);
  assert.equal(n.increments,1);assert.ok(n.growthRate<1.6);assert.equal(measuredStartupTarget(120,120,n),12);
 });
+
+test('unknown throughput retains actual watch time at double speed',()=>{
+ const unknown={speed:2,elapsedMs:0,growthRate:0,increments:0};
+ assert.equal(measuredStartupTarget(120,120,unknown),24);assert.equal(measuredStartupTarget(120,3,unknown),3);
+});

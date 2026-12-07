@@ -338,3 +338,20 @@ test('closing during pending next preparation cannot resurrect the viewing sessi
  await pending.fulfill({status:502,json:{error:'cancelled pending preparation'}}).catch(()=>{});
  await page.waitForTimeout(300);expect(snapshots.at(-1).release).toBe(true);
 });
+
+test('standby resumes a manifest aborted before parsing without replacing its video',async({page})=>{
+ const {readFile}=await import('node:fs/promises');let manifests=0;
+ await page.route('**/api/inspect*',r=>{const n=new URL(r.request().url()).searchParams.get('episode');return r.fulfill({json:{state:'media_ready',mediaUrl:`/api/media/manifest-${n}/index.m3u8`,durationSeconds:24,notes:[]}})});
+ await page.route('**/api/media/manifest-*/*',async r=>{
+  const url=new URL(r.request().url()),name=url.pathname.split('/').pop()!;
+  if(url.pathname.includes('manifest-2')&&name==='index.m3u8'&&++manifests===1)await new Promise(resolve=>setTimeout(resolve,4000));
+  await r.fulfill({body:await readFile('/tmp/hongguo-hls-fixture/'+name),contentType:name.endsWith('m3u8')?'application/vnd.apple.mpegurl':'video/mp4'}).catch(()=>{});
+ });
+ await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();
+ await expect.poll(()=>manifests,{timeout:12000}).toBe(1);
+ await page.locator('.playback-slot[data-episode="2"] video').evaluate(v=>{(window as any).__manifestVideo=v});
+ await page.locator('.playback-slot.is-active video').evaluate(v=>v.dispatchEvent(new Event('seeking')));
+ await expect.poll(()=>manifests,{timeout:8000}).toBeGreaterThanOrEqual(2);
+ await expect(page.getByText('下一集已就绪',{exact:false})).toBeVisible({timeout:10000});
+ expect(await page.locator('.playback-slot[data-episode="2"] video').evaluate(v=>v===(window as any).__manifestVideo)).toBe(true);
+});

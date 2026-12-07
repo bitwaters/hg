@@ -9,7 +9,8 @@ export type StartupNetwork={speed:number;elapsedMs:number;growthRate:number;incr
 // Keep the established runway unless repeated observations show sustained
 // download capacity well above consumption. This never changes server readiness.
 export function measuredStartupTarget(duration:number,remaining:number,n:StartupNetwork):number{
- const conservative=startupTarget(duration,remaining),speed=Number.isFinite(n.speed)?Math.max(.25,n.speed):1;
+ const speed=Number.isFinite(n.speed)?Math.max(.25,n.speed):1;
+ const conservative=Math.min(Number.isFinite(remaining)?remaining:30,30,startupTarget(duration,remaining)*Math.max(1,speed));
  if(n.elapsedMs<1000||n.increments<2||!Number.isFinite(n.growthRate)||n.growthRate<speed*1.6)return conservative;
  return Math.min(conservative,Math.max(4,4*speed));
 }
