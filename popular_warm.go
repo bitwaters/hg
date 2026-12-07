@@ -49,9 +49,26 @@ func (m *mediaCoordinator) foregroundWorkLocked() bool {
 
 // Uses the existing live recommendation interests; no additional recommendation
 // requests or synthetic identities are generated for speculative work.
+func (m *mediaCoordinator) popularInterestedLocked(e *cachedMedia) bool {
+	if e.record == nil || e.record.Result.MediaType == "mp4" {
+		return false
+	}
+	for _, s := range m.warming {
+		for _, c := range s.items {
+			if c.Episode == 1 && e.record.Result.SeriesID == c.ID && (s.quality == "best" || s.quality == e.record.Result.Quality) && e.record.Asset == currentDeliveryAsset(e.record.Asset, s.codec == "hevc-main") {
+				return true
+			}
+		}
+	}
+	return false
+}
 func (m *mediaCoordinator) choosePopularLocked(now time.Time) (*warmSession, warmCandidate) {
 	var used int64
 	for _, e := range m.files {
+		if e.record != nil && e.record.Popular && e.record.Complete && !m.popularInterestedLocked(e) {
+			e.record.Popular = false
+			m.persistEntryLocked(e)
+		}
 		if e.record != nil && e.record.Popular {
 			used += max(e.size, int64(0))
 		}
@@ -78,7 +95,7 @@ func (m *mediaCoordinator) choosePopularLocked(now time.Time) (*warmSession, war
 				if e.record.Result.Quality != s.quality && s.quality != "best" {
 					continue
 				}
-				if wantsHEVC != isHEVCAsset(e.record.Asset) {
+				if e.record.Result.MediaType == "mp4" || e.record.Asset != currentDeliveryAsset(e.record.Asset, wantsHEVC) {
 					continue
 				}
 				if e.record.Complete || e.active || e.promoting {
@@ -94,7 +111,9 @@ func (m *mediaCoordinator) choosePopularLocked(now time.Time) (*warmSession, war
 	}
 	return best, candidate
 }
-func isHEVCAsset(asset string) bool { return strings.HasSuffix(asset, "/hevc-main-v1") }
+func isHEVCAsset(asset string) bool {
+	return strings.HasSuffix(asset, "/hevc-main-v1") || strings.HasSuffix(asset, "/hevc-main-v2")
+}
 
 // Starts at most one popular complete producer using an existing warm slot.
 // Caller holds the coordinator lock. The worker holds no lock across network I/O.

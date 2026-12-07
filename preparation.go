@@ -28,7 +28,7 @@ func mp4Delivery(ctx context.Context) bool { v, _ := ctx.Value(deliveryKey{}).(b
 func playbackCacheQuality(ctx context.Context) string {
 	q := requestedQuality(ctx)
 	if hevcDelivery(ctx) {
-		q += "~hevc"
+		q += "~hevc2"
 	}
 	if mp4Delivery(ctx) {
 		q += "~mp4"

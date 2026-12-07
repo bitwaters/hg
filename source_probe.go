@@ -94,8 +94,19 @@ func hevcDelivery(ctx context.Context) bool {
 	return v && !mp4Delivery(ctx)
 }
 func deliveryAsset(ctx context.Context, asset string) string {
-	if hevcDelivery(ctx) {
-		return asset + "/hevc-main-v1"
+	return currentDeliveryAsset(asset, hevcDelivery(ctx))
+}
+func currentDeliveryAsset(asset string, hevc bool) string {
+	asset = strings.TrimSuffix(strings.TrimSuffix(asset, "/hevc-main-v1"), "/hevc-main-v2")
+	parts := strings.Split(asset, "/")
+	if len(parts) >= 2 {
+		codec := parts[len(parts)-2]
+		if strings.Contains(codec, "264") || strings.Contains(codec, "avc") {
+			return asset
+		}
+	}
+	if hevc {
+		return asset + "/hevc-main-v2"
 	}
 	return asset
 }

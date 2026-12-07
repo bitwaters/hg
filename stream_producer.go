@@ -33,7 +33,7 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 	q, choices, fallback := playbackChoices(pb, requestedQuality(ctx))
 	cacheQ := q
 	if hevcDelivery(ctx) {
-		cacheQ += "~hevc"
+		cacheQ += "~hevc2"
 	}
 	key := fmt.Sprintf("%s/%d/%s", identity.Series, identity.Episode, cacheQ)
 	asset := canonicalMediaKey(pb.VideoID, pb.EpisodeID, q, stream.Codec)
@@ -219,7 +219,7 @@ func (a *adapter) prepareStream(ctx context.Context, pb *model.Playback) (string
 
 // Closed segments are immutable. A continuation generation must reproduce every
 // already published byte before its manifest is allowed to extend the timeline.
-func publishSegments(stage, dest string, verified map[string]bool) (string, error) {
+func publishSegments(stage, dest string, verified map[string]bool, safeTail ...bool) (string, error) {
 	b, err := os.ReadFile(filepath.Join(stage, "index.m3u8"))
 	if os.IsNotExist(err) {
 		return "", nil
@@ -228,6 +228,14 @@ func publishSegments(stage, dest string, verified map[string]bool) (string, erro
 		return "", err
 	}
 	playlist := string(b)
+	merged := map[string][]byte{}
+	if len(safeTail) > 0 && safeTail[0] {
+		playlist, merged, err = terminalPublication(stage, playlist)
+		if err != nil || playlist == "" {
+			return "", err
+		}
+		b = []byte(playlist)
+	}
 	names := []string{"init.mp4"}
 	for _, line := range strings.Split(playlist, "\n") {
 		line = strings.TrimSpace(line)
@@ -253,6 +261,10 @@ func publishSegments(stage, dest string, verified map[string]bool) (string, erro
 			continue
 		}
 		data, e := os.ReadFile(filepath.Join(stage, name))
+		if merged[name] != nil {
+			data = merged[name]
+			e = nil
+		}
 		if e != nil {
 			return "", e
 		}
@@ -397,7 +409,7 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		productionErr = &capacityError{"source_timeout", "源视频探测超时，请稍后重试"}
 		return
 	}
-	copyTracks = probe.copyAllowed(strings.HasSuffix(entry.record.Asset, "/hevc-main-v1"))
+	copyTracks = probe.copyAllowed(isHEVCAsset(entry.record.Asset))
 	for {
 		m.Lock()
 		entry.record.Result.OutputCodec = "h264"
@@ -482,7 +494,7 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 					}
 				}
 				if productionErr == nil {
-					playlist, e := publishSegments(stage, entry.path, verified)
+					playlist, e := publishSegments(stage, entry.path, verified, copyTracks && probe.Video == "hevc")
 					if e != nil {
 						productionErr = e
 						stop()
@@ -540,7 +552,7 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 			}
 			return
 		}
-		playlist, e := publishSegments(stage, entry.path, verified)
+		playlist, e := publishSegments(stage, entry.path, verified, copyTracks && probe.Video == "hevc")
 		if e != nil {
 			productionErr = e
 			return
@@ -576,7 +588,7 @@ func readPlaylist(dir string) string {
 func (a *adapter) resumeOfficial(work context.Context, identity mediaIdentity, asset, url, q string) error {
 	work = context.WithValue(work, qualityKey{}, q)
 	work = context.WithValue(work, expectedAssetKey{}, asset)
-	work = context.WithValue(work, codecPolicyKey{}, strings.HasSuffix(asset, "/hevc-main-v1"))
+	work = context.WithValue(work, codecPolicyKey{}, isHEVCAsset(asset))
 	var result *inspection
 	var err error
 	if a.prepare != nil {

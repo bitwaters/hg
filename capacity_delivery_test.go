@@ -26,8 +26,12 @@ func TestCodecProbeAndSourceSharing(t *testing.T) {
 	}
 	base := canonicalMediaKey("video", "", "1080p", "bytevc1")
 	hevc := context.WithValue(context.Background(), codecPolicyKey{}, true)
-	if deliveryAsset(hevc, base) == base || sourceID(deliveryAsset(hevc, base)) != sourceID(base) || sourceID(base+"/mp4") != sourceID(base) {
+	if sourceID(base+"/hevc-main-v1") != sourceID(base) || deliveryAsset(hevc, base) == base || sourceID(deliveryAsset(hevc, base)) != sourceID(base) || sourceID(base+"/mp4") != sourceID(base) {
 		t.Fatal("output isolation or shared input broken")
+	}
+	h264 := canonicalMediaKey("video", "", "1080p", "h264")
+	if deliveryAsset(hevc, h264) != h264 {
+		t.Fatal("compatible H264 output duplicated")
 	}
 	if playbackCacheQuality(hevc) == playbackCacheQuality(context.Background()) {
 		t.Fatal("codec aliases collide")
@@ -131,7 +135,7 @@ func TestPopularBudgetAndPreemptionBackoff(t *testing.T) {
 	if found, _ := m.choosePopularLocked(time.Now()); found != s {
 		t.Fatal("candidate absent")
 	}
-	e := cacheEntry(t, m, "popular", packageRecord{Popular: true, Complete: true}, 0)
+	e := cacheEntry(t, m, "popular", packageRecord{Popular: true, Complete: true, Result: inspection{SeriesID: series, CurrentEpisode: 1}}, 0)
 	e.size = popularBudget
 	if found, _ := m.choosePopularLocked(time.Now()); found != nil {
 		t.Fatal("popular soft budget ignored")
@@ -225,5 +229,65 @@ func TestCodecFallbackIsAcceptedInPlaybackTelemetry(t *testing.T) {
 	a.servePlaybackEvents(w, httptest.NewRequest("POST", "/api/playback-events", strings.NewReader(`{"event":"codec-fallback","detail":"","status":0,"elapsedMs":0}`)))
 	if w.Code != 204 || len(m.events) != 1 || m.events[0].Event != "codec-fallback" {
 		t.Fatal("fallback telemetry rejected", w.Code)
+	}
+}
+
+func TestTinyHEVCTailMergedBeforePublishingWithoutChangingExistingSegments(t *testing.T) {
+	stage, dest := t.TempDir(), t.TempDir()
+	for name, data := range map[string]string{"init.mp4": "init", "seg000000.m4s": "a", "seg000001.m4s": "b", "seg000002.m4s": "c"} {
+		if err := os.WriteFile(filepath.Join(stage, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	header := "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\"\n"
+	partial := header + "#EXTINF:2.000000,\nseg000000.m4s\n#EXTINF:2.000000,\nseg000001.m4s\n"
+	_ = os.WriteFile(filepath.Join(stage, "index.m3u8"), []byte(partial), 0600)
+	verified := map[string]bool{}
+	first, err := publishSegments(stage, dest, verified, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(first, "seg000001") || playlistSeconds(first) != 2 {
+		t.Fatal("uncommitted lookbehind exposed", first)
+	}
+	nearEnd := partial + "#EXTINF:0.066667,\nseg000002.m4s\n"
+	_ = os.WriteFile(filepath.Join(stage, "index.m3u8"), []byte(nearEnd), 0600)
+	interim, e := publishSegments(stage, dest, verified, true)
+	if e != nil || strings.Contains(interim, "seg000001") {
+		t.Fatal("tiny tail exposed previous fragment before ENDLIST", interim, e)
+	}
+	complete := nearEnd + "#EXT-X-ENDLIST\n"
+	_ = os.WriteFile(filepath.Join(stage, "index.m3u8"), []byte(complete), 0600)
+	final, err := publishSegments(stage, dest, verified, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(final, "seg000002") || !strings.Contains(final, "#EXTINF:2.066667,") || !strings.Contains(final, "#EXT-X-ENDLIST") {
+		t.Fatal("tiny tail not joined", final)
+	}
+	a, _ := os.ReadFile(filepath.Join(dest, "seg000000.m4s"))
+	b, _ := os.ReadFile(filepath.Join(dest, "seg000001.m4s"))
+	original, _ := os.ReadFile(filepath.Join(stage, "seg000001.m4s"))
+	if string(a) != "a" || string(b) != "bc" || string(original) != "b" {
+		t.Fatal("published or source bytes changed", string(a), string(b), string(original))
+	}
+	if _, err = publishSegments(stage, dest, map[string]bool{}, true); err != nil {
+		t.Fatal("repeated publication changed bytes", err)
+	}
+}
+
+func TestPopularOldFormatDemotedWithoutDeletingCompleteCache(t *testing.T) {
+	a, m := testCache(t)
+	series := "7710503618658454553"
+	asset := canonicalMediaKey("video", "", "1080p", "bytevc1") + "/hevc-main-v1"
+	e := cacheEntry(t, m, "old", packageRecord{Popular: true, Complete: true, Asset: asset, Result: inspection{SeriesID: series, CurrentEpisode: 1, Quality: "1080p", MediaType: "hls"}}, 0)
+	e.size = popularBudget
+	s := &warmSession{owner: a, quality: "best", codec: "hevc-main", items: []warmCandidate{{ID: series, Episode: 1}}, active: map[string]context.CancelFunc{}, retries: map[string]warmRetry{}}
+	m.warming = map[string]*warmSession{"s": s}
+	if candidate, _ := m.choosePopularLocked(time.Now()); candidate != s {
+		t.Fatal("old format occupied speculative budget")
+	}
+	if e.record.Popular || m.files[e.token] != e {
+		t.Fatal("old complete output deleted rather than demoted")
 	}
 }

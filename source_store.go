@@ -21,7 +21,7 @@ type sourceEntry struct {
 }
 
 func sourceID(asset string) string {
-	sum := sha256.Sum256([]byte(strings.TrimSuffix(baseAsset(asset), "/hevc-main-v1")))
+	sum := sha256.Sum256([]byte(strings.TrimSuffix(strings.TrimSuffix(baseAsset(asset), "/hevc-main-v1"), "/hevc-main-v2")))
 	return hex.EncodeToString(sum[:20])
 }
 
