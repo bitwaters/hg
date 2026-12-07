@@ -13,4 +13,4 @@
 
 ## 4. Verification and delivery
 - [x] 4.1 Run Go race/vet, unit and browser regressions including lifecycle, native fallback and five-episode playback.
-- [ ] 4.2 Document behavior and limits, publish tested changes and deploy through GitHub/Compose, verify cloud playback.
+- [x] 4.2 Document behavior and limits, publish tested changes and deploy through GitHub/Compose, verify cloud playback.
