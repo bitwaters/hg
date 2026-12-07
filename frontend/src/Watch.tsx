@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import Artplayer from 'artplayer';
 import {PlayerSlot} from './player-slot';
-import {bufferAhead,startupTarget,reportPlayback} from './playback-policy';
+import {bufferAhead,startupTarget,reportPlayback,preloadResumeTarget} from './playback-policy';
 import {shouldPreload,preparationEstimate} from './preload';
 import {warmSessionID} from './recommendation-prewarm';
 import type { Detail, Drama, Library, PreparationProgress, PreparationStage, Playback } from './types';
@@ -120,7 +120,7 @@ export function Watch({ initial, initialEpisode, library, updateLibrary, onClose
    if(job?.slot){
     // Hysteresis preserves the standby MediaSource while yielding network to
     // the current episode. A final short tail counts as fully buffered.
-    const safe=buffered/speed>=28||buffered+.2>=remaining;
+    const safe=buffered/speed>=preloadResumeTarget(speed)||buffered+.2>=remaining;
     const low=buffered/speed<12&&buffered+.2<remaining;
     if(low)job.slot.stream.setLoading(false);else if(safe&&!job.slot.checkReady(speed,job.result?.durationSeconds))job.slot.stream.setLoading(true);
     if(job.slot.checkReady(speed,job.result?.durationSeconds)){job.slot.stream.setLoading(false);setPreloadStatus('下一集已就绪')}
