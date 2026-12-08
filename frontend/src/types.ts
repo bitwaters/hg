@@ -1,4 +1,4 @@
-export type Drama = { id: string; title: string; description: string; cover: string; episodeCount: number; contentType?: 'live'|'comic'|'unknown'; tags?: string[]; seasonIndex?: number; albumId?: string; match?: 'exact' | 'title' | 'related' };
+export type Drama = { id: string; title: string; description: string; cover: string; episodeCount: number; contentType?: 'live'|'comic'|'unknown'|'unsupported'; tags?: string[]; seasonIndex?: number; albumId?: string; match?: 'exact' | 'title' | 'related' };
 export type Episode = { number: number; id: string; state: 'listed' | 'unavailable' | 'not_provided' };
 export type Detail = Drama & { episodes: Episode[]; status: string };
 export type Catalog = { items: Drama[]; cursor?: string; hasMore: boolean; source: string; session?: string; notice?: string };

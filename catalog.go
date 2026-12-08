@@ -224,7 +224,7 @@ func (a *adapter) serveCatalog(w http.ResponseWriter, r *http.Request) {
 			seen[s.ID] = true
 		}
 	}
-	{
+	if q != "" || kind != "all" || category != "" && category != "all" {
 		out.Items, err = a.hydrateDramas(ctx, client, out.Items)
 		if err != nil {
 			writeJSON(w, 502, map[string]string{"error": "剧集分类资料暂时无法读取，请重试。"})
@@ -383,13 +383,20 @@ func (a *adapter) hydrateDramas(ctx context.Context, c seriesBatchReader, items 
 	byID := map[string]*model.Series{}
 	for _, d := range details {
 		if d.Series != nil {
+			if len(d.Episodes) > 0 {
+				if detail, err := toDetail(d); err == nil {
+					a.cacheCatalog("series:"+d.Series.ID, detail)
+				}
+			}
 			byID[d.Series.ID] = d.Series
 		}
 	}
 	out := []drama{}
 	for _, d := range items {
 		if s := byID[d.ID]; s != nil {
-			if s.ContentType != model.ContentUnknown && s.ContentType != model.ContentShortSeries && s.ContentType != model.ContentShortPlay && s.ContentType != model.ContentMotionComic && s.ContentType != model.ContentUnrealShortPlay {
+			metadata := seriesMetadata(s)
+			if metadata.ContentType == "unsupported" {
+				rememberMetadata(metadata)
 				continue
 			}
 			d = summaryDrama(s.SeriesSummary)
@@ -397,6 +404,7 @@ func (a *adapter) hydrateDramas(ctx context.Context, c seriesBatchReader, items 
 			d.Tags = seriesTags(s)
 			d.SeasonIndex = s.SeasonIndex
 			d.AlbumID = s.RelatedAlbumID
+			rememberMetadata(d)
 		} else {
 			return nil, errors.New("剧集分类资料不完整")
 		}

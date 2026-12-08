@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 const drama = { id: '7710503618658454553', title: '回归测试短剧', description: '这是一条自动化回归测试资料。', cover: '', episodeCount: 3 };
 const detail = { ...drama, status: 'finished', episodes: [1, 2, 3].map(n => ({ number: n, id: `771050556482809346${n}`, state: n === 3 ? 'unavailable' : 'listed' })) };
 test.beforeEach(async ({ page }) => {
+  await page.route('**/api/catalog-metadata',r=>r.fulfill({json:{items:[]}}));
   await page.route('**/api/playback/session',route=>route.fulfill({json:{ok:true}}));
   await page.route('**/api/watch-session',route=>route.fulfill({json:{ok:true}}));
   await page.route('**/api/prewarm',route=>route.fulfill({status:202,json:{accepted:0}}));
@@ -417,4 +418,28 @@ test('transport failures keep the codec and never start duplicate conversion',as
  await page.route('**/api/media/offline/*',r=>r.abort('internetdisconnected'));
  await page.goto('/');await page.getByRole('button',{name:'立即播放',exact:true}).first().click();await expect(page.getByRole('alert')).toContainText('网络连接中断',{timeout:30000});
  expect(requests).toHaveLength(1);expect(requests[0]).not.toContain('delivery=mp4');expect(requests[0]).toContain('codec=hevc-main');
+});
+
+test('homepage snapshot paints immediately during a slow refresh',async({page})=>{
+ let release!:()=>void;const waiting=new Promise<void>(resolve=>release=resolve);
+ await page.route('**/api/catalog?*',async r=>{await waiting;await r.fulfill({json:{items:[{...drama,title:'最新推荐'}],hasMore:false,source:'official'}}).catch(()=>{})});
+ await page.addInitScript(d=>localStorage.setItem('hongguo.home-snapshot.v1',JSON.stringify({at:Date.now(),items:[d],sections:[],source:'上次推荐'})),drama);
+ await page.goto('/');await expect(page.locator('.hero h1')).toHaveText(drama.title);await expect(page.locator('.hero-title-skeleton')).toHaveCount(0);
+ release();await expect(page.locator('.hero h1')).toHaveText('最新推荐');
+});
+
+test('official hot cards acquire verified comic type without delaying the hero',async({page})=>{
+ const hot={...drama,id:'7710503618658454554',title:'官方热播测试'};let release!:()=>void;const pending=new Promise<void>(r=>release=r);
+ await page.route('**/api/official-home*',r=>r.fulfill({json:{sections:[{title:'热播',items:[hot]}]}}));
+ await page.route('**/api/catalog-metadata',async r=>{await pending;await r.fulfill({json:{items:[{id:hot.id,contentType:'comic',tags:['玄幻']}]}}).catch(()=>{})});
+ await page.goto('/');await expect(page.locator('.hero h1')).toBeVisible();await expect(page.getByText('类型待确认',{exact:true})).toHaveCount(0);
+ release();await expect(page.getByRole('region',{name:'官网热播',exact:true}).locator('.content-type-badge')).toHaveText('漫剧');
+});
+
+test('refresh recommendations follows cursor and replaces cards while hot order stays stable',async({page})=>{
+ await page.addInitScript(()=>{window.IntersectionObserver=class{observe(){}disconnect(){}unobserve(){}takeRecords(){return []}} as any});
+ let requestedCursor='';
+ await page.route('**/api/catalog?*',r=>{const u=new URL(r.request().url());requestedCursor=u.searchParams.get('cursor')||'';return r.fulfill({json:{items:requestedCursor?[{...drama,id:'7710503618658454555',title:'下一批推荐'}]:[drama],cursor:requestedCursor?undefined:'official-next',session:'existing-session',hasMore:!requestedCursor,source:'official'}})});
+ await page.goto('/');await expect(page.locator('.hero h1')).toHaveText(drama.title);await page.getByRole('button',{name:'换一批推荐',exact:true}).click();
+ await expect(page.locator('.hero h1')).toHaveText('下一批推荐');expect(requestedCursor).toBe('official-next');
 });

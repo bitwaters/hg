@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import type { Catalog, Detail, Drama, Library, WatchRecord, Related } from './types';
-import { getJSON } from './api';
+import { getJSON,ensureProfile } from './api';
+import {readHomeSnapshot,saveHomeSnapshot,clearHomeSnapshot} from './home-snapshot';
+import {nextRecommendations} from './catalog-refresh';
 import { emptyLibrary, mergeDramas, readLibrary, toggleFavorite, writeLibrary } from './library';
 import { Icon } from './icons';
 import { Watch } from './Watch';
@@ -25,13 +27,20 @@ export function App() {
   const [contentType,setContentType]=useState('all');
   const [input, setInput] = useState('');
   const [query, setQuery] = useState('');
-  const [officialHome,setOfficialHome]=useState<{title:string;items:Drama[]}[]>([]);
+  const [snapshot]=useState(()=>{try{return readHomeSnapshot(window.localStorage)}catch{return undefined}});
+  const [officialHome,setOfficialHome]=useState<{title:string;items:Drama[]}[]>(snapshot?.sections||[]);
   const [officialError,setOfficialError]=useState('');
-  const [catalog, setCatalog] = useState<Catalog>({ items: [], hasMore: false, source: '' });
+  const [catalog, setCatalog] = useState<Catalog>({ items: snapshot?.items||[], hasMore: false, source: snapshot?.source||'' });
+  const [catalogView,setCatalogView]=useState<View>('home');
   const [loading, setLoading] = useState(true);
   const [moreLoading, setMoreLoading] = useState(false);
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
+  const [refreshing,setRefreshing]=useState(false);
+  const refreshController=useRef<AbortController|null>(null);
+  const metadataSeen=useRef(new Set<string>());
+  const [metadataVersion,setMetadataVersion]=useState(0);
+  const feedFetchedAt=useRef(snapshot?.at||0);
   const [selected, setSelected] = useState<string | null>(null);
   const [watch, setWatch] = useState<{ drama: Drama; episode: number } | null>(null);
   const [scrolled, setScrolled] = useState(false);
@@ -49,17 +58,46 @@ export function App() {
   useEffect(() => { const fn = () => setScrolled(window.scrollY > 30); window.addEventListener('scroll', fn, { passive: true }); return () => window.removeEventListener('scroll', fn); }, []);
   useEffect(() => {
     const generation = ++feedGeneration.current;
+    setCatalogView(view);
+    refreshController.current?.abort();setRefreshing(false);
     moreController.current?.abort(); loadingPage.current=false; stalledPages.current=0; setMoreLoading(false);
     if (view === 'favorites' || view === 'history') { setLoading(false); setError(''); return; }
     const controller = new AbortController();
-    setLoading(true); setError(''); setCatalog({ items: [], hasMore: false, source: '' });
+    setLoading(true); setError(''); if(view!=='home')setCatalog({ items: [], hasMore: false, source: '' });else if(catalogView!=='home'){let cached;try{cached=readHomeSnapshot(window.localStorage)}catch{};feedFetchedAt.current=cached?.at||0;setCatalog({items:cached?.items||[],hasMore:false,source:cached?.source||''})}
     getJSON<Catalog>(`/api/catalog?type=${contentType}&category=${category}&q=${encodeURIComponent(view === 'search' ? query : '')}&refresh=${reload ? '1' : '0'}`, controller.signal)
-      .then(data => { if (generation === feedGeneration.current) setCatalog(data); })
+      .then(data => { if (generation === feedGeneration.current){feedFetchedAt.current=Date.now();setCatalog(old=>{const known=new Map(old.items.map(d=>[d.id,d]));return {...data,items:data.items.map(d=>({...known.get(d.id),...d}))}})} })
       .catch(e => { if (!controller.signal.aborted) setError(e.message); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [view, query, category, contentType, reload]);
-  useEffect(()=>{const controller=new AbortController();setOfficialError('');getJSON<{sections:{title:string;items:Drama[]}[]}>(`/api/official-home?refresh=${reload?'1':'0'}`,controller.signal).then(d=>setOfficialHome(d.sections)).catch(e=>{if(!controller.signal.aborted)setOfficialError(e.message)});return()=>controller.abort()},[reload]);
+  useEffect(()=>{const controller=new AbortController();setOfficialError('');getJSON<{sections:{title:string;items:Drama[]}[]}>('/api/official-home',controller.signal).then(d=>setOfficialHome(d.sections)).catch(e=>{if(!controller.signal.aborted)setOfficialError(e.message)});return()=>controller.abort()},[]);
+  async function refreshRecommendations(){
+    if(refreshing)return;
+    const controller=new AbortController();refreshController.current=controller;
+    moreController.current?.abort();loadingPage.current=false;setMoreLoading(false);
+    const generation=++feedGeneration.current;setRefreshing(true);setNewRecommendations(false);setError('');
+    try{
+      const data=await nextRecommendations(catalog,(cursor,session)=>getJSON<Catalog>(`/api/catalog?type=${contentType}&category=${category}&refresh=1${cursor?`&cursor=${encodeURIComponent(cursor)}&session=${encodeURIComponent(session||'')}`:''}`,controller.signal));
+      if(generation===feedGeneration.current){feedFetchedAt.current=Date.now();setCatalog(data);stalledPages.current=0;}
+    }catch(e){if(!controller.signal.aborted&&generation===feedGeneration.current)setError((e as Error).message)}
+    finally{if(generation===feedGeneration.current)setRefreshing(false)}
+  }
+  useEffect(()=>()=>refreshController.current?.abort(),[]);
+  useEffect(()=>{if(view==='home'&&catalogView==='home'&&feedFetchedAt.current&&(catalog.items.length||officialHome.length))saveHomeSnapshot(window.localStorage,catalog,officialHome,feedFetchedAt.current)},[catalog,officialHome,view,catalogView]);
+  const metadataIDs=[...new Set([...officialHome.flatMap(s=>s.items).slice(0,12),...catalog.items.slice(0,48)].filter(d=>!d.contentType||d.contentType==='unknown').map(d=>d.id))].join(',');
+  useEffect(()=>{
+    if(loading||watch||selected)return;
+    const ids=metadataIDs.split(',').filter(id=>id&&!metadataSeen.current.has(id)).slice(0,24);if(!ids.length)return;
+    const controller=new AbortController();
+    const enrich=(items:Drama[],byID:Map<string,Drama>)=>items.map(d=>{const m=byID.get(d.id);return m?{...d,contentType:m.contentType,tags:m.tags,seasonIndex:m.seasonIndex,albumId:m.albumId}:d}).filter(d=>d.contentType!=='unsupported');
+    void(async()=>{await ensureProfile();for(let start=0;start<ids.length;start+=24){
+      const batch=ids.slice(start,start+24);const r=await fetch('/api/catalog-metadata',{method:'POST',signal:controller.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:batch})});if(!r.ok)throw new Error('metadata unavailable');
+      const data=await r.json() as {items:Drama[]};if(controller.signal.aborted)return;
+      const byID=new Map(data.items.map(d=>[d.id,d]));batch.forEach(id=>metadataSeen.current.add(id));setMetadataVersion(n=>n+1);
+      setCatalog(old=>({...old,items:enrich(old.items,byID)}));setOfficialHome(old=>old.map(section=>({...section,items:enrich(section.items,byID)})));
+    }})().catch(()=>{});
+    return()=>controller.abort();
+  },[metadataIDs,metadataVersion,loading,watch,selected]);
   function navigate(next: View) { setView(next); setCategory('all');setContentType('all'); setQuery(''); setError(''); window.scrollTo({ top: 0, behavior: 'smooth' }); }
   function play(drama: Drama, episode?: number) { setSelected(null); setWatch({ drama, episode: episode ?? library.history.find(r => r.drama.id === drama.id)?.episode ?? 1 }); }
   function search(e: FormEvent) {
@@ -82,23 +120,24 @@ export function App() {
     finally { if (generation === feedGeneration.current) {loadingPage.current=false;setMoreLoading(false);} }
   }
   useEffect(()=>{
-    const target=sentinel.current;if(!target||!catalog.hasMore||loading||error||moreLoading||watch||selected)return;
+    const target=sentinel.current;if(!target||!catalog.hasMore||loading||error||moreLoading||watch||selected||refreshing)return;
     const observer=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting))void loadMore()},{rootMargin:'500px'});observer.observe(target);return()=>observer.disconnect();
-  },[catalog,loading,error,moreLoading,view,watch,selected]);
+  },[catalog,loading,error,moreLoading,view,watch,selected,refreshing]);
   useEffect(()=>{
     let hiddenAt=Date.now();const visibility=()=>{if(document.hidden)hiddenAt=Date.now();else if(Date.now()-hiddenAt>5*60*1000)setNewRecommendations(true)};
     const timer=window.setInterval(()=>setNewRecommendations(true),5*60*1000);document.addEventListener('visibilitychange',visibility);
     return()=>{clearInterval(timer);document.removeEventListener('visibilitychange',visibility)};
   },[]);
   useRecommendationPrewarm(mergeDramas(catalog.items,officialHome.flatMap(s=>s.items)).slice(0,50).map(d=>d.id),library.quality||'best',view==='home'&&!watch&&!selected&&library.preload!==false);
-  useEffect(()=>{if(view!=='home'||watch||selected||loading||moreLoading||error||!catalog.hasMore||catalog.items.length>=50)return;const timer=setTimeout(()=>void loadMore(),8000);return()=>clearTimeout(timer)},[view,watch,selected,loading,moreLoading,error,catalog]);
+  useEffect(()=>{if(view!=='home'||watch||selected||loading||refreshing||moreLoading||error||!catalog.hasMore||catalog.items.length>=50)return;const timer=setTimeout(()=>void loadMore(),8000);return()=>clearTimeout(timer)},[view,watch,selected,loading,refreshing,moreLoading,error,catalog]);
   const favorite = (d: Drama) => library.favorites.some(f => f.id === d.id);
   const toggle = (d: Drama) => updateLibrary(old => toggleFavorite(old, d));
-  const hero = catalog.items[0];
+  const hero = catalog.items[0]||officialHome[0]?.items[0]||library.history[0]?.drama;
   const finishedCount = library.history.filter(r => r.completed).length;
   const renderCard = (d:Drama) => <DramaCard key={d.id} drama={d} saved={favorite(d)} progress={library.history.find(r=>r.drama.id===d.id)} onDetails={()=>setSelected(d.id)} onPlay={()=>play(d)} onFavorite={()=>toggle(d)} />;
   const isHome = view === 'home';
 
+  const refreshButton=<button className="button outline" disabled={refreshing||loading} onClick={()=>void refreshRecommendations()}>{refreshing?'正在换一批…':newRecommendations?'有新推荐 · 换一批':'换一批推荐'}</button>;
   return <><div inert={watch ? true : undefined}>
     <header className={`site-header ${scrolled || !isHome ? 'solid' : ''}`}>
       <button className="wordmark" onClick={() => navigate('home')} aria-label="红果，回到首页">红果<span>HONGGUO</span></button>
@@ -113,11 +152,11 @@ export function App() {
 
     <main>
       {isHome && <section className={`hero ${!hero ? 'hero-empty' : ''}`}>
-        {hero?.cover && <img className="hero-image" src={hero.cover} alt="" onError={e => { e.currentTarget.style.visibility = 'hidden'; }} />}
+        {hero?.cover && <img className="hero-image" fetchPriority="high" decoding="async" src={hero.cover} alt="" onLoad={e=>{e.currentTarget.style.visibility='visible'}} onError={e => { e.currentTarget.style.visibility = 'hidden'; }} />}
         <div className="hero-shade" />
         <div className="hero-copy">
           <p className="eyebrow"><span className="mini-brand">H</span> 你的私人短剧放映室</p>
-          {loading ? <><div className="skeleton hero-title-skeleton" /><div className="skeleton hero-text-skeleton" /><p className="hero-caption">正在为你寻找好故事…</p></> : hero ? <>
+          {loading&&!hero ? <><div className="skeleton hero-title-skeleton" /><div className="skeleton hero-text-skeleton" /><p className="hero-caption">正在为你寻找好故事…</p></> : hero ? <>
             <p className="hero-kicker">今日，就从这部开始</p><h1 title={hero.title}>{hero.title}</h1>
             <div className="hero-meta"><span>红果短剧</span>{hero.episodeCount > 0 && <span>共 {hero.episodeCount} 集</span>}<span className="outline-label">竖屏故事</span></div>
             <p className="hero-description">{hero.description || '把零散的时间，留给一个好故事。选一部喜欢的短剧，随时开始，接着上次的情节继续看。'}</p>
@@ -138,14 +177,14 @@ export function App() {
           {view === 'favorites' ? library.favorites.length ? <div className="poster-grid">{library.favorites.map(d => <DramaCard key={d.id} drama={d} saved={true} progress={library.history.find(r => r.drama.id === d.id)} onDetails={() => setSelected(d.id)} onPlay={() => play(d)} onFavorite={() => toggle(d)} />)}</div> : <Empty icon="heart" title="把喜欢的故事，留在这里" text="在短剧卡片或详情页点击收藏，下次就能快速找到。" action={() => navigate('browse')} actionText="去片库逛逛" /> : library.history.length ? <div className="history-grid">{library.history.map(record => <ContinueCard key={record.drama.id} record={record} onPlay={() => play(record.drama, record.episode)} onDetails={() => setSelected(record.drama.id)} />)}</div> : <Empty icon="clock" title="你的下一段故事，还没开始" text="开始观看一部短剧，这里会自动记住你看到哪一集。" action={() => navigate('browse')} actionText="发现一部好剧" />}
         </> : <>
           {!isHome && <div className="page-heading"><p className="eyebrow">红果 · 短剧片库</p><h1>{view === 'search' ? `搜索「${query}」` : '找到你的下一部好剧'}</h1><p>{view === 'search' ? '来自红果的真实搜索结果' : '甜宠、古装、逆袭、悬疑，总有一个故事适合此刻。'}</p></div>}
-          <div className="feed-toolbar"><p>{catalog.source}{catalog.notice ? ` · ${catalog.notice}` : ''}</p>{(isHome||view==='browse'&&category==='all')&&<button className="button outline" onClick={()=>{setNewRecommendations(false);setReload(n=>n+1)}}>{newRecommendations?'有新推荐 · 换一批':'换一批推荐'}</button>}</div>
-          <div className="browse-heading"><div><h2>{isHome ? '值得一看的好故事' : view === 'search' ? '搜索结果' : '浏览短剧'}</h2>{isHome && <p>为每一个片刻，找到一个故事</p>}</div>{isHome && <button className="link-button" onClick={() => navigate('browse')}>探索片库 <Icon name="chevron" size={16} /></button>}</div>
+          <div className="feed-toolbar"><p>{catalog.source}{catalog.notice ? ` · ${catalog.notice}` : ''}</p>{view==='browse'&&category==='all'&&refreshButton}</div>
+          <div className="browse-heading"><div><h2>{isHome ? '值得一看的好故事' : view === 'search' ? '搜索结果' : '浏览短剧'}</h2>{isHome && <p>为每一个片刻，找到一个故事</p>}</div>{isHome && <div className="recommendation-actions">{refreshButton}<button className="link-button" onClick={() => navigate('browse')}>探索片库 <Icon name="chevron" size={16} /></button></div>}</div>
           {!isHome&&<div className="category-tabs type-tabs" aria-label="内容类型">{[['all','全部类型'],['live','真人剧'],['comic','漫剧']].map(([value,label])=><button key={value} className={contentType===value?'active':''} onClick={()=>{setContentType(value);if(isHome)setView('browse')}}>{label}</button>)}</div>}
           {view !== 'search' && <div className="category-tabs" aria-label="短剧题材">{categories.map(([id, title]) => <button key={id} className={category === id ? 'active' : ''} onClick={() => { setCategory(id); if (isHome) setView('browse'); }}>{title}</button>)}</div>}
-          {loading ? <div className="poster-grid" aria-label="正在加载剧集" aria-busy="true">{Array.from({ length: 12 }, (_, i) => <div className="card-skeleton" key={i}><div className="skeleton" /><span className="skeleton" /></div>)}</div> : <>
+          {loading&&!catalog.items.length ? <div className="poster-grid" aria-label="正在加载剧集" aria-busy="true">{Array.from({ length: 12 }, (_, i) => <div className="card-skeleton" key={i}><div className="skeleton" /><span className="skeleton" /></div>)}</div> : <>
             {error && <ErrorPanel message={error} onRetry={() => setReload(n => n + 1)} />}
             {catalog.items.length > 0 ? isHome ? <>
-              <Carousel label="推荐短剧">{catalog.items.slice(0, 12).map(d => <DramaCard key={d.id} drama={d} saved={favorite(d)} progress={library.history.find(r => r.drama.id === d.id)} onDetails={() => setSelected(d.id)} onPlay={() => play(d)} onFavorite={() => toggle(d)} />)}</Carousel>
+              <Carousel key={catalog.items[0]?.id} label="推荐短剧">{catalog.items.slice(0, 12).map(d => <DramaCard key={d.id} drama={d} saved={favorite(d)} progress={library.history.find(r => r.drama.id === d.id)} onDetails={() => setSelected(d.id)} onPlay={() => play(d)} onFavorite={() => toggle(d)} />)}</Carousel>
               {catalog.items.length > 12 && <Row title="还有这些好故事" subtitle="再看一眼，也许就心动"><Carousel label="更多短剧">{catalog.items.slice(12, 24).map(d => <DramaCard key={d.id} drama={d} saved={favorite(d)} progress={library.history.find(r => r.drama.id === d.id)} onDetails={() => setSelected(d.id)} onPlay={() => play(d)} onFavorite={() => toggle(d)} />)}</Carousel></Row>}
               {catalog.items.length>24&&<VirtualGrid>{catalog.items.slice(24).map(renderCard)}</VirtualGrid>}
               <div className="library-invitation"><div><span className="eyebrow">故事不止于此</span><h2>下一部心动，等你发现。</h2><p>去片库看看，找到属于你的下一段故事。</p></div><button className="button outline" onClick={() => navigate('browse')}>浏览全部短剧 <Icon name="grid" size={18} /></button></div>
@@ -153,7 +192,7 @@ export function App() {
             {catalog.hasMore && <div ref={sentinel} className="load-more"><button className="button outline" onClick={loadMore} disabled={moreLoading}>{moreLoading ? '正在加载…' : '再发现一些'}</button></div>}
           </>}
         </>}
-        <footer className="site-footer"><div><span className="footer-brand">红果</span><span>小屏故事，大有看头。</span></div><div><span>个人自用 · 本机保存观看记录</span><a href="/verify/" target="_blank" rel="noreferrer">视频源诊断</a></div><p>非官方个人播放器，剧集资料与视频来自红果内容服务。<button className="link-button reset-profile" onClick={async()=>{if(!window.confirm('重置当前浏览器的推荐身份？收藏和观看记录会保留。'))return;try{await fetch('/api/profile',{method:'DELETE'}).then(r=>{if(!r.ok)throw new Error('重置失败，请重试')});setReload(n=>n+1)}catch(e){setError((e as Error).message)}}}>重置推荐身份</button></p></footer>
+        <footer className="site-footer"><div><span className="footer-brand">红果</span><span>小屏故事，大有看头。</span></div><div><span>个人自用 · 本机保存观看记录</span><a href="/verify/" target="_blank" rel="noreferrer">视频源诊断</a></div><p>非官方个人播放器，剧集资料与视频来自红果内容服务。<button className="link-button reset-profile" onClick={async()=>{if(!window.confirm('重置当前浏览器的推荐身份？收藏和观看记录会保留。'))return;try{await fetch('/api/profile',{method:'DELETE'}).then(r=>{if(!r.ok)throw new Error('重置失败，请重试')});clearHomeSnapshot(window.localStorage);feedFetchedAt.current=0;metadataSeen.current.clear();setCatalog({items:[],hasMore:false,source:''});setReload(n=>n+1)}catch(e){setError((e as Error).message)}}}>重置推荐身份</button></p></footer>
       </div>
     </main>
     </div>{selected && <DetailModal id={selected} onClose={() => setSelected(null)} onPlay={play} saved={d => favorite(d)} onFavorite={toggle} history={library.history} quality={library.quality||'best'} />}
@@ -164,7 +203,7 @@ export function App() {
 function DramaCard({ drama, saved, progress, onDetails, onPlay, onFavorite }: { drama: Drama; saved: boolean; progress?: WatchRecord; onDetails: () => void; onPlay: () => void; onFavorite: () => void }) {
   const count = drama.episodeCount > 0 ? `共 ${drama.episodeCount} 集` : '查看剧集详情';
   const caption = progress ? `看到第 ${progress.episode} 集 · ${count}` : `${count}${saved ? ' · 已收藏' : ''}`;
-  return <article className="drama-card" data-drama-id={drama.id}><div className="poster-wrap"><button className="poster-button" title={drama.title} onClick={onDetails} aria-label={`查看《${drama.title}》详情`}><Poster drama={drama} /><span className="poster-vignette" /><span className="poster-brand">红果<span>短剧</span></span><span className="content-type-badge">{drama.contentType==='live'?'真人剧':drama.contentType==='comic'?'漫剧':'类型待确认'}</span><span className="poster-count">{drama.episodeCount > 0 ? `${drama.seasonIndex ? `第 ${drama.seasonIndex} 季 · ` : ''}${drama.episodeCount} 集` : '短剧'}</span></button><div className="card-quick"><button className="round-button play-round" aria-label={`播放《${drama.title}》`} onClick={onPlay}><Icon name="play" size={18} /></button><button className="round-button" aria-label={`${saved ? '取消收藏' : '收藏'}《${drama.title}》`} aria-pressed={saved} onClick={onFavorite}><Icon name={saved ? 'check' : 'plus'} size={18} /></button></div></div><button className="card-name poster-title" title={drama.title} onClick={onDetails}>{drama.title}</button><p className="card-caption" title={caption}>{caption}</p></article>;
+  return <article className="drama-card" data-drama-id={drama.id}><div className="poster-wrap"><button className="poster-button" title={drama.title} onClick={onDetails} aria-label={`查看《${drama.title}》详情`}><Poster drama={drama} /><span className="poster-vignette" /><span className="poster-brand">红果<span>短剧</span></span>{(drama.contentType==='live'||drama.contentType==='comic')&&<span className="content-type-badge">{drama.contentType==='live'?'真人剧':'漫剧'}</span>}<span className="poster-count">{drama.episodeCount > 0 ? `${drama.seasonIndex ? `第 ${drama.seasonIndex} 季 · ` : ''}${drama.episodeCount} 集` : '短剧'}</span></button><div className="card-quick"><button className="round-button play-round" aria-label={`播放《${drama.title}》`} onClick={onPlay}><Icon name="play" size={18} /></button><button className="round-button" aria-label={`${saved ? '取消收藏' : '收藏'}《${drama.title}》`} aria-pressed={saved} onClick={onFavorite}><Icon name={saved ? 'check' : 'plus'} size={18} /></button></div></div><button className="card-name poster-title" title={drama.title} onClick={onDetails}>{drama.title}</button><p className="card-caption" title={caption}>{caption}</p></article>;
 }
 function Poster({ drama }: { drama: Drama }) {
   const [failed, setFailed] = useState(false);

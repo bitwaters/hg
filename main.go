@@ -110,6 +110,7 @@ func newHandler(a *adapter, port int) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/media/", a.serveMedia)
 	mux.HandleFunc("/api/catalog", a.serveCatalog)
+	mux.HandleFunc("/api/catalog-metadata", a.serveCatalogMetadata)
 	mux.HandleFunc("/api/series", a.serveSeries)
 	mux.HandleFunc("/api/related", a.serveRelated)
 	mux.HandleFunc("/api/official-home", a.serveOfficialHome)
