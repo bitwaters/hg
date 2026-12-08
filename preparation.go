@@ -112,6 +112,7 @@ type preparationJob struct {
 	ctx      context.Context
 	key      string
 	done     chan struct{}
+	notify   chan struct{}
 	cancel   context.CancelFunc
 	bg       bool
 	next     bool
@@ -124,9 +125,10 @@ type preparationJob struct {
 	err      error
 }
 type cachedMedia struct {
-	queued        bool
-	queuedAt      time.Time
-	writeMu       sync.Mutex
+	queued         bool
+	queuedAt       time.Time
+	hasLegacyInput bool
+	writeMu        sync.Mutex
 	owner         *adapter
 	token, path   string
 	used, pin     time.Time
@@ -161,6 +163,8 @@ type cachedMedia struct {
 }
 type mediaCoordinator struct {
 	sync.Mutex
+	bgCtx           context.Context
+	bgCancel        context.CancelFunc
 	jobs            map[string]*preparationJob
 	setupQueue      *priorityQueue
 	remuxQueue      *priorityQueue
@@ -192,7 +196,8 @@ const preparationReservation int64 = 96 << 20
 func (a *adapter) mediaCoordinator() *mediaCoordinator {
 	a.coordinatorOnce.Do(func() {
 		if a.coordinator == nil {
-			a.coordinator = &mediaCoordinator{jobs: map[string]*preparationJob{}, files: map[string]*cachedMedia{}, dir: filepath.Join(".cache", "media"), network: make(chan struct{}, 4)}
+			bgCtx, bgCancel := context.WithCancel(context.Background())
+			a.coordinator = &mediaCoordinator{bgCtx: bgCtx, bgCancel: bgCancel, jobs: map[string]*preparationJob{}, files: map[string]*cachedMedia{}, dir: filepath.Join(".cache", "media"), network: make(chan struct{}, 4)}
 		}
 	})
 	return a.coordinator
@@ -305,7 +310,7 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 		worker = context.WithValue(worker, prefixKey{}, prefixSeconds(ctx))
 		reservation := &reservationTicket{}
 		worker = context.WithValue(worker, reservationKey{}, reservation)
-		j = &preparationJob{ctx: worker, key: key, done: make(chan struct{}), cancel: cancel, bg: bg, next: next, watch: watch, episode: n, page: page, progress: preparationProgress{Stage: "queued"}}
+		j = &preparationJob{ctx: worker, key: key, done: make(chan struct{}), notify: make(chan struct{}), cancel: cancel, bg: bg, next: next, watch: watch, episode: n, page: page, progress: preparationProgress{Stage: "queued"}}
 		m.jobs[key] = j
 		job := j
 		go func() {
@@ -327,7 +332,15 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 						err = errors.New("媒体缓存空间不足，请关闭其他播放页面后重试")
 					} else if result == nil {
 						work := context.WithValue(worker, setupReleaseKey{}, release)
-						work = context.WithValue(work, progressContextKey{}, progressCallback(func(p preparationProgress) { m.Lock(); job.progress = p; m.Unlock() }))
+						work = context.WithValue(work, progressContextKey{}, progressCallback(func(p preparationProgress) {
+							m.Lock()
+							if p != job.progress {
+								job.progress = p
+								close(job.notify)
+								job.notify = make(chan struct{})
+							}
+							m.Unlock()
+						}))
 						if a.prepare != nil {
 							result, err = a.prepare(work, input, n)
 						} else {
@@ -382,12 +395,11 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 		}
 		m.Unlock()
 	}()
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
 	last := preparationProgress{Stage: "queued"}
 	for {
 		m.Lock()
 		p := j.progress
+		notify := j.notify
 		m.Unlock()
 		if p != last {
 			reportDownload(ctx, p)
@@ -396,7 +408,7 @@ func (a *adapter) inspectGuestContext(ctx context.Context, input string, n int) 
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-ticker.C:
+		case <-notify:
 		case <-j.done:
 			m.Lock()
 			p, r, err := j.progress, j.result, j.err
@@ -493,27 +505,46 @@ func (a *adapter) serveLease(w http.ResponseWriter, r *http.Request) {
 func (a *adapter) cleanOrphanMedia() { a.restorePackages() }
 
 // Maintenance also runs when the browser is closed and no API requests arrive.
-func (a *adapter) startCacheMaintenance() {
+func (a *adapter) startCacheMaintenance(contexts ...context.Context) {
 	a.sdkPoolOnce.Do(func() {
 		if a.sdkPool == nil {
 			a.sdkPool = &runtimePool{entries: map[*adapter]*sdkRuntime{}}
 		}
 	})
+	m := a.mediaCoordinator()
+	ctx := m.bgCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(contexts) > 0 && contexts[0] != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		stop := context.AfterFunc(contexts[0], cancel)
+		go func() {
+			<-ctx.Done()
+			stop()
+			cancel()
+		}()
+	}
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
-		for range ticker.C {
-			a.sdkPool.Lock()
-			for a.sdkPool.reclaimLocked(time.Now(), false) {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				a.sdkPool.Lock()
+				for a.sdkPool.reclaimLocked(time.Now(), false) {
+				}
+				a.sdkPool.Unlock()
+				m.Lock()
+				m.reconcileDemandsLocked()
+				m.cleanLocked(0)
+				m.flushDirtyLocked()
+				m.Unlock()
+				m.notifyQueues()
 			}
-			a.sdkPool.Unlock()
-			m := a.mediaCoordinator()
-			m.Lock()
-			m.reconcileDemandsLocked()
-			m.cleanLocked(0)
-			m.flushDirtyLocked()
-			m.Unlock()
-			m.notifyQueues()
 		}
 	}()
 }
@@ -598,6 +629,9 @@ func (a *adapter) cachedPlaybackContextLocked(ctx context.Context, page string, 
 func (a *adapter) stopMediaWork() {
 	m := a.mediaCoordinator()
 	m.Lock()
+	if m.bgCancel != nil {
+		m.bgCancel()
+	}
 	var done []<-chan struct{}
 	for _, j := range m.jobs {
 		j.cancel()

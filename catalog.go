@@ -369,29 +369,40 @@ type seriesBatchReader interface {
 }
 
 func (a *adapter) hydrateDramas(ctx context.Context, c seriesBatchReader, items []drama) ([]drama, error) {
-	ids := []string{}
+	if len(items) == 0 {
+		return items, nil
+	}
+	ids := make([]string, 0, len(items))
 	for _, d := range items {
 		ids = append(ids, d.ID)
 	}
-	if len(ids) == 0 {
-		return items, nil
-	}
-	details, e := c.GetSeriesBatch(ctx, ids)
-	if e != nil {
-		return nil, e
+	ready, missing := cachedMetadata(ids)
+	cachedByID := make(map[string]drama, len(ready))
+	for _, d := range ready {
+		cachedByID[d.ID] = d
 	}
 	byID := map[string]*model.Series{}
-	for _, d := range details {
-		if d.Series != nil {
-			if len(d.Episodes) > 0 {
-				if detail, err := toDetail(d); err == nil {
-					a.cacheCatalog("series:"+d.Series.ID, detail)
+	if len(missing) > 0 {
+		missingIDs := make([]string, 0, len(missing))
+		for _, d := range missing {
+			missingIDs = append(missingIDs, d.ID)
+		}
+		details, e := c.GetSeriesBatch(ctx, missingIDs)
+		if e != nil {
+			return nil, e
+		}
+		for _, d := range details {
+			if d.Series != nil {
+				if len(d.Episodes) > 0 {
+					if detail, err := toDetail(d); err == nil {
+						a.cacheCatalog("series:"+d.Series.ID, detail)
+					}
 				}
+				byID[d.Series.ID] = d.Series
 			}
-			byID[d.Series.ID] = d.Series
 		}
 	}
-	out := []drama{}
+	out := make([]drama, 0, len(items))
 	for _, d := range items {
 		if s := byID[d.ID]; s != nil {
 			metadata := seriesMetadata(s)
@@ -405,6 +416,14 @@ func (a *adapter) hydrateDramas(ctx context.Context, c seriesBatchReader, items 
 			d.SeasonIndex = s.SeasonIndex
 			d.AlbumID = s.RelatedAlbumID
 			rememberMetadata(d)
+		} else if m, ok := cachedByID[d.ID]; ok {
+			if m.ContentType == "unsupported" {
+				continue
+			}
+			d.ContentType = m.ContentType
+			d.Tags = m.Tags
+			d.SeasonIndex = m.SeasonIndex
+			d.AlbumID = m.AlbumID
 		} else {
 			return nil, errors.New("剧集分类资料不完整")
 		}

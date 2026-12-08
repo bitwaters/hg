@@ -8,6 +8,18 @@ const backend: ProxyOptions = {
 
 export default defineConfig({
   base: '/',
-  build: { outDir: '../web/app', emptyOutDir: true, rollupOptions:{output:{manualChunks:(id:string)=>id.includes('node_modules/hls.js')?'hls':undefined}}  },
+  build: {
+    outDir: '../web/app',
+    emptyOutDir: true,
+    rollupOptions: {
+      input: {
+        main: 'index.html',
+        verify: 'verify.html',
+      },
+      output: {
+        manualChunks: (id: string) => (id.includes('node_modules/hls.js') ? 'hls' : undefined),
+      },
+    },
+  },
   server: { proxy: Object.fromEntries(['/api', '/verify', '/style.css', '/app.js'].map(path => [path, backend])) },
 });

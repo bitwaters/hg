@@ -285,6 +285,9 @@ func publishSegments(stage, dest string, verified map[string]bool, safeTail ...b
 		}
 		verified[name] = true
 	}
+	if bytes.Equal(old, b) {
+		return playlist, nil
+	}
 	if err = os.WriteFile(filepath.Join(dest, "index.m3u8.part"), b, 0600); err != nil {
 		return "", err
 	}
@@ -478,6 +481,7 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 		go func() { finished <- cmd.Wait() }()
 		ticker := time.NewTicker(80 * time.Millisecond)
 		verified := map[string]bool{}
+		lastPublished := ""
 		stoppedPrefix := false
 		lastSizeCheck := time.Time{}
 		running := true
@@ -498,7 +502,8 @@ func (a *adapter) produceStream(ctx context.Context, cancel context.CancelFunc, 
 					if e != nil {
 						productionErr = e
 						stop()
-					} else if playlist != "" {
+					} else if playlist != "" && playlist != lastPublished {
+						lastPublished = playlist
 						m.Lock()
 						entry.produced = playlistSeconds(playlist)
 						if validFirstSegment(entry.path) {

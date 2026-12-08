@@ -79,16 +79,13 @@ func main() {
 		}
 		return
 	}
-	if *port < 1 || *port > 65535 {
-		log.Fatal("端口必须为 1–65535")
-	}
 	a.cleanOrphanMedia()
-	a.startCacheMaintenance()
-	addr := net.JoinHostPort(*listen, strconv.Itoa(*port))
-	server := &http.Server{Addr: addr, Handler: newHandler(a, *port), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 180 * time.Second, IdleTimeout: 60 * time.Second}
-	fmt.Printf("红果 · 私人放映室\n打开 %s\n视频源诊断：%s/verify/\n按 Ctrl+C 停止服务\n", deployment.primary, deployment.primary)
 	runContext, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	a.startCacheMaintenance(runContext)
+	addr := net.JoinHostPort(*listen, strconv.Itoa(*port))
+	server := &http.Server{Addr: addr, Handler: newHandlerWithDeployment(a, *port, deployment, nil), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 180 * time.Second, IdleTimeout: 60 * time.Second}
+	fmt.Printf("红果 · 私人放映室\n打开 %s\n视频源诊断：%s/verify/\n按 Ctrl+C 停止服务\n", deployment.primary, deployment.primary)
 	server.BaseContext = func(net.Listener) context.Context { return runContext }
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()
@@ -107,6 +104,10 @@ func main() {
 
 func newHandler(a *adapter, port int) http.Handler {
 	deployment, configErr := deploymentConfig(port)
+	return newHandlerWithDeployment(a, port, deployment, configErr)
+}
+
+func newHandlerWithDeployment(a *adapter, port int, deployment deployment, configErr error) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/media/", a.serveMedia)
 	mux.HandleFunc("/api/catalog", a.serveCatalog)
@@ -164,11 +165,21 @@ func newHandler(a *adapter, port int) http.Handler {
 		writeJSON(w, 200, result)
 	})
 	web, _ := fs.Sub(assets, "web")
-	mux.Handle("/verify/", http.StripPrefix("/verify/", http.FileServer(http.FS(web))))
 	app, appErr := fs.Sub(web, "app")
 	if appErr == nil {
 		mux.Handle("/assets/", http.FileServer(http.FS(app)))
 	}
+	verifyFiles := http.StripPrefix("/verify/", http.FileServer(http.FS(web)))
+	mux.HandleFunc("/verify/", func(w http.ResponseWriter, r *http.Request) {
+		if (r.URL.Path == "/verify/" || r.URL.Path == "/verify/index.html") && appErr == nil {
+			if b, err := fs.ReadFile(app, "verify.html"); err == nil {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write(b)
+				return
+			}
+		}
+		verifyFiles.ServeHTTP(w, r)
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" && appErr == nil {
 			if b, err := fs.ReadFile(app, "index.html"); err == nil {
@@ -197,7 +208,7 @@ func newHandler(a *adapter, port int) http.Handler {
 		}
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data:; media-src 'self' blob: https://hongguoduanju.com; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'")
 		if a.profileID == "" && strings.HasPrefix(r.URL.Path, "/api/") && r.URL.Path != "/api/health" {
-			a.profileRequest(w, r, port)
+			a.profileRequestWithConfig(w, r, port, deployment)
 			return
 		}
 		mux.ServeHTTP(w, r)

@@ -60,7 +60,8 @@ func (a *adapter) restorePackages() {
 			_ = os.RemoveAll(path)
 			continue
 		}
-		m.files[f.Name()] = &cachedMedia{token: f.Name(), path: path, size: size, used: record.Used, record: &record, demand: record.Demand, hits: record.Hits, recentUntil: record.RecentUntil}
+		_, legacyErr := os.Stat(filepath.Join(path, "input"))
+		m.files[f.Name()] = &cachedMedia{token: f.Name(), path: path, size: size, used: record.Used, record: &record, demand: record.Demand, hits: record.Hits, recentUntil: record.RecentUntil, hasLegacyInput: legacyErr == nil}
 	}
 	m.Lock()
 	m.cleanLocked(0)

@@ -443,3 +443,107 @@ test('refresh recommendations follows cursor and replaces cards while hot order 
  await page.goto('/');await expect(page.locator('.hero h1')).toHaveText(drama.title);await page.getByRole('button',{name:'换一批推荐',exact:true}).click();
  await expect(page.locator('.hero h1')).toHaveText('下一批推荐');expect(requestedCursor).toBe('official-next');
 });
+
+test('search resets hidden content type filter and detail modal resets episode page across recommendations', async ({ page }) => {
+ const longDrama = { ...drama, id: '7710503618658454601', title: '长篇测试剧', episodeCount: 60 };
+ const shortDrama = { ...drama, id: '7710503618658454602', title: '短篇推荐剧', episodeCount: 5 };
+ const searchTypes: string[] = [];
+ let relatedCalls = 0;
+ await page.route('**/api/catalog*', r => {
+  const u = new URL(r.request().url());
+  if (u.searchParams.get('q')) searchTypes.push(u.searchParams.get('type') || '');
+  return r.fulfill({ json: { items: [{ ...longDrama, match: 'exact' }], hasMore: false, source: 'TEST FIXTURE' } });
+ });
+ await page.route('**/api/series*', r => {
+  const id = new URL(r.request().url()).searchParams.get('id');
+  const count = id === shortDrama.id ? 5 : 60;
+  const base = id === shortDrama.id ? shortDrama : longDrama;
+  return r.fulfill({ json: { ...base, status: 'finished', episodes: Array.from({ length: count }, (_, i) => ({ number: i + 1, id: `${id}-${i + 1}`, state: 'listed' })) } });
+ });
+ await page.route('**/api/related*', r => {
+  relatedCalls++;
+  if (relatedCalls === 1) return r.fulfill({ status: 502, json: { error: '季信息暂时不可用' } });
+  return r.fulfill({ json: { seasons: [], similar: [], recommended: [shortDrama], notice: 'TEST FIXTURE' } });
+ });
+ await page.goto('/');
+ await page.getByRole('button', { name: '短剧片库', exact: true }).click();
+ await page.getByRole('button', { name: '漫剧', exact: true }).click();
+ const box = page.getByRole('textbox', { name: '搜索短剧或粘贴官方链接' });
+ await box.fill('长篇');
+ await box.press('Enter');
+ await expect.poll(() => searchTypes).toContain('all');
+ await page.getByRole('button', { name: `查看《${longDrama.title}》详情`, exact: true }).click();
+ const dialog = page.getByRole('dialog');
+ await expect(dialog.getByRole('heading', { name: longDrama.title })).toBeVisible();
+ await dialog.getByRole('button', { name: '重试季信息', exact: true }).click();
+ await expect(dialog.getByRole('heading', { name: longDrama.title })).toBeVisible();
+ await expect(dialog.locator('.season-summary')).toContainText('暂未获取其他季信息');
+ await dialog.getByLabel('选择分集范围').selectOption('1');
+ await expect(dialog.getByRole('button', { name: '播放第 31 集', exact: true })).toBeVisible();
+ await dialog.getByRole('button', { name: `查看《${shortDrama.title}》详情`, exact: true }).click();
+ await expect(dialog.getByRole('heading', { name: shortDrama.title })).toBeVisible();
+ await expect(dialog.getByRole('button', { name: '播放第 1 集', exact: true })).toBeVisible();
+ await expect.poll(() => new URL(page.url()).hash).toContain(`detail=${shortDrama.id}`);
+ // Back returns to previous drama in detail modal, then closes detail modal.
+ await page.goBack();
+ await expect(dialog.getByRole('heading', { name: longDrama.title })).toBeVisible();
+ await page.goBack();
+ await expect(dialog).toHaveCount(0);
+});
+
+test('episode switch replaces URL hash and preload failure backs off instead of tight-looping', async ({ page }) => {
+ const clip = await readFile('/tmp/hongguo-ui-test.mp4');
+ let prefetchAttempts = 0;
+ await page.route('**/api/inspect*', r => {
+  const u = new URL(r.request().url());
+  const ep = u.searchParams.get('episode');
+  if (u.searchParams.get('prefetch') === '1') {
+   prefetchAttempts++;
+   return r.fulfill({ status: 502, json: { error: 'upstream preload error' } });
+  }
+  return r.fulfill({ json: { state: 'media_ready', mediaUrl: `/api/media/urlsync-${ep}`, durationSeconds: 24, qualities: ['540p'], quality: '540p' } });
+ });
+ await page.route('**/api/media/urlsync-*', r => r.fulfill({ body: clip, contentType: 'video/mp4' }));
+ await page.goto('/');
+ const startHistoryLen = await page.evaluate(() => history.length);
+ await page.getByRole('button', { name: '立即播放', exact: true }).first().click();
+ const watch = page.getByRole('dialog', { name: `正在观看《${drama.title}》` });
+ const video = watch.locator('.playback-slot.is-active video');
+ await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeGreaterThan(0);
+ await expect.poll(() => decodeURIComponent(new URL(page.url()).hash)).toContain(`watch=${drama.id}:1`);
+ // Wait for first preload failure and verify exponential backoff prevents immediate tight-loop retries.
+ await video.evaluate((v: HTMLVideoElement) => { v.currentTime = 11; void v.play(); });
+ await expect.poll(() => prefetchAttempts, { timeout: 12000 }).toBe(1);
+ await page.waitForTimeout(1200);
+ expect(prefetchAttempts).toBe(1);
+ // Switch to episode 2: URL updates via replaceState without growing history length.
+ await watch.getByRole('button', { name: '播放第 2 集', exact: true }).click();
+ await expect.poll(() => decodeURIComponent(new URL(page.url()).hash)).toContain(`watch=${drama.id}:2`);
+ const afterSwitchHistoryLen = await page.evaluate(() => history.length);
+ expect(afterSwitchHistoryLen).toBe(startHistoryLen + 1);
+ // Reloading restores episode 2 directly.
+ await page.reload();
+ await expect(page.getByRole('dialog', { name: `正在观看《${drama.title}》` }).locator('video')).toHaveAttribute('src', '/api/media/urlsync-2');
+});
+
+test('history entries can be removed individually or cleared and badge does not overlap quick actions', async ({ page }) => {
+ const hot = { ...drama, id: '7710503618658454701', title: '角标测试剧', contentType: 'comic' as const };
+ await page.addInitScript(d => {
+  localStorage.setItem('hongguo.library.v1', JSON.stringify({
+   favorites: [],
+   history: [{ drama: d, episode: 2, seconds: 30, duration: 120, updatedAt: Date.now(), completed: false }],
+   speed: 1, autoplay: true, preload: true, quality: 'best',
+  }));
+ }, hot);
+ await page.route('**/api/catalog*', r => r.fulfill({ json: { items: [hot], hasMore: false, source: 'TEST FIXTURE' } }));
+ await page.goto('/');
+ const card = page.locator('.drama-card').first();
+ await card.hover();
+ const badgeBox = await card.locator('.content-type-badge').boundingBox();
+ const quickBox = await card.locator('.card-quick').boundingBox();
+ expect(badgeBox!.y + badgeBox!.height).toBeLessThanOrEqual(quickBox!.y);
+ await page.getByRole('button', { name: '观看记录', exact: true }).click();
+ await expect(page.getByRole('button', { name: `删除《${hot.title}》观看记录`, exact: true })).toBeVisible();
+ await page.getByRole('button', { name: `删除《${hot.title}》观看记录`, exact: true }).click();
+ await expect(page.getByText('你的下一段故事，还没开始')).toBeVisible();
+});

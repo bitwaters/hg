@@ -71,7 +71,11 @@ func (a *adapter) servePrewarm(w http.ResponseWriter, r *http.Request) {
 	m.Lock()
 	if m.warming == nil {
 		m.warming = map[string]*warmSession{}
-		go m.runWarmQueue()
+		ctx := m.bgCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		go m.runWarmQueue(ctx)
 	}
 	key := a.profileID + "/" + in.Session
 	s := m.warming[key]
@@ -133,10 +137,22 @@ func (a *adapter) servePrewarm(w http.ResponseWriter, r *http.Request) {
 	m.Unlock()
 	writeJSON(w, 202, map[string]any{"accepted": accepted})
 }
-func (m *mediaCoordinator) runWarmQueue() {
+func (m *mediaCoordinator) runWarmQueue(ctx context.Context) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	for range ticker.C {
+	for {
+		select {
+		case <-ctx.Done():
+			m.Lock()
+			for _, s := range m.warming {
+				for _, cancel := range s.active {
+					cancel()
+				}
+			}
+			m.Unlock()
+			return
+		case <-ticker.C:
+		}
 		m.Lock()
 		now := time.Now()
 		for key, s := range m.warming {

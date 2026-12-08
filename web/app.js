@@ -33,7 +33,8 @@ async function inspect(input, autoplay = false) {
   $('inspect-button').disabled = true; text('inspect-button', '正在检查…');
   $('request-status').className = ''; text('request-status', activeChannel === 'guest' ? '正在复用匿名设备、查询分集并准备视频；首次处理可能需要 10–60 秒…' : '正在读取官方页面和视频样本，通常需要几秒…');
   try {
-    const response = await fetch(`/api/inspect?input=${encodeURIComponent(input)}&mode=${activeChannel}&episode=${encodeURIComponent($('episode-number').value)}`, {signal: controller.signal});
+    const needsMP4 = activeChannel === 'guest' && !player.canPlayType('application/vnd.apple.mpegurl');
+    const response = await fetch(`/api/inspect?input=${encodeURIComponent(input)}&mode=${activeChannel}&episode=${encodeURIComponent($('episode-number').value)}${needsMP4 ? '&delivery=mp4' : ''}`, {signal: controller.signal});
     const data = await response.json();
     if (version !== requestVersion) return;
     if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
@@ -62,7 +63,7 @@ function render(data) {
   $('official-link').href = data.sourceUrl; $('official-link').hidden = false;
   $('notes').replaceChildren(...data.notes.map(note => { const li = document.createElement('li'); li.textContent = note; return li; }));
   const probe = data.probe;
-  text('check-media', data.state === 'media_ready' ? '官方 CDN 已取流 · 本机 MP4 已生成' : probe ? (probe.error || `HTTP ${probe.httpStatus} · ${probe.mp4Header ? 'MP4 文件头有效' : probe.contentType}`) : data.guest ? (data.guest.message || '尚未准备媒体') : '未发现可检查地址');
+  text('check-media', data.state === 'media_ready' ? `官方 CDN 已取流 · 本机 ${(data.mediaType || 'mp4').toUpperCase()} 已生成` : probe ? (probe.error || `HTTP ${probe.httpStatus} · ${probe.mp4Header ? 'MP4 文件头有效' : probe.contentType}`) : data.guest ? (data.guest.message || '尚未准备媒体') : '未发现可检查地址');
   $('episodes').replaceChildren(...data.episodes.map(episode => {
     const button = document.createElement('button'); button.type = 'button'; button.className = 'episode';
     const canInspect = data.channel === 'guest' ? episode.state === 'listed' : Boolean(episode.pageUrl);

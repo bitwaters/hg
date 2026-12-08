@@ -246,16 +246,11 @@ func (m *mediaCoordinator) usageLocked() int64 {
 }
 func (m *mediaCoordinator) cleanLocked(need int64) bool {
 	m.cleanInputsLocked(need)
+	m.cleanLegacyInputsLocked()
 	now := time.Now()
 	p := m.limits()
 	list := []*cachedMedia{}
 	for _, e := range m.files {
-		if !e.active && e.readers == 0 && e.record != nil && e.record.Complete {
-			if _, err := os.Stat(filepath.Join(e.path, "input")); err == nil {
-				removeInput(e.path)
-				e.size = packageSize(e.path)
-			}
-		}
 		protected := e.protected(now)
 		if e.active && now.After(e.pin) && len(e.leases) == 0 && e.background && e.cancel != nil && !(e.nextDemand && m.entryDemandLocked(e)) {
 			e.cancel()
@@ -476,7 +471,42 @@ func (m *mediaCoordinator) grantLocked(e *cachedMedia, a *adapter) {
 	a.mediaFiles[e.token] = path
 	a.mediaMu.Unlock()
 }
-func removeInput(dir string) { _ = os.RemoveAll(filepath.Join(dir, "input")) }
+func removeInput(dir string) error { return os.RemoveAll(filepath.Join(dir, "input")) }
+
+// Remove migrated legacy per-package input directories outside the coordinator mutex.
+func (m *mediaCoordinator) cleanLegacyInputsLocked() {
+	var targets []*cachedMedia
+	for _, e := range m.files {
+		if !e.hasLegacyInput || e.evicting || e.active || e.readers > 0 || e.record == nil || !e.record.Complete {
+			continue
+		}
+		e.readers++
+		targets = append(targets, e)
+	}
+	if len(targets) == 0 {
+		return
+	}
+	m.Unlock()
+	for _, e := range targets {
+		e.writeMu.Lock()
+		err := removeInput(e.path)
+		var size int64
+		if err == nil {
+			size = packageSize(e.path)
+		}
+		e.writeMu.Unlock()
+		m.Lock()
+		e.readers--
+		if err == nil {
+			e.hasLegacyInput = false
+			e.size = size
+		} else {
+			m.metrics.DeletionErrors++
+		}
+		m.Unlock()
+	}
+	m.Lock()
+}
 
 func (e *cachedMedia) watched(now time.Time) bool {
 	for id, until := range e.viewers {

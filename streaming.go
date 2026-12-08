@@ -134,5 +134,5 @@ func (a *adapter) serveSegment(w http.ResponseWriter, r *http.Request, token, na
 	} else {
 		w.Header().Set("Content-Type", "video/mp4")
 	}
-	http.ServeContent(w, r, name, stat.ModTime(), file)
+	http.ServeContent(newIdleDeadlineWriter(w, 60*time.Second), r, name, stat.ModTime(), file)
 }

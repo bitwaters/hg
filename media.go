@@ -247,8 +247,32 @@ func (a *adapter) serveMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "video/mp4")
-	http.ServeContent(w, r, "episode.mp4", stat.ModTime(), f)
+	http.ServeContent(newIdleDeadlineWriter(w, 60*time.Second), r, "episode.mp4", stat.ModTime(), f)
 }
+
+type idleDeadlineWriter struct {
+	http.ResponseWriter
+	controller *http.ResponseController
+	timeout    time.Duration
+}
+
+func newIdleDeadlineWriter(w http.ResponseWriter, timeout time.Duration) *idleDeadlineWriter {
+	iw := &idleDeadlineWriter{ResponseWriter: w, controller: http.NewResponseController(w), timeout: timeout}
+	iw.extend()
+	return iw
+}
+func (w *idleDeadlineWriter) extend() {
+	_ = w.controller.SetWriteDeadline(time.Now().Add(w.timeout))
+}
+func (w *idleDeadlineWriter) Write(p []byte) (int, error) {
+	w.extend()
+	n, err := w.ResponseWriter.Write(p)
+	if n > 0 {
+		w.extend()
+	}
+	return n, err
+}
+func (w *idleDeadlineWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 var outputDuration = regexp.MustCompile(`Duration: ([0-9]+):([0-9]+):([0-9.]+)`)
 

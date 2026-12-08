@@ -109,8 +109,13 @@ func (m *mediaCoordinator) cleanInputsLocked(needs ...int64) {
 			continue
 		}
 		// Mark as referenced across filesystem work, closing admission/delete races.
+		// Invariant: gate is released before refs drops to 0, so refs == 0 implies gate is free.
 		e.refs++
-		e.gate <- struct{}{}
+		select {
+		case e.gate <- struct{}{}:
+		default:
+			panic("source_store invariant violated: gate occupied while refs == 0")
+		}
 		m.Unlock()
 		err := os.RemoveAll(e.path)
 		m.Lock()

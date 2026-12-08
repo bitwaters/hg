@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addProgress, emptyLibrary, mergeDramas, nextEpisode, readLibrary, resumePosition, storageKey, toggleFavorite, writeLibrary } from './library.ts';
+import { addProgress, clearHistory, emptyLibrary, exportLibraryJSON, importLibraryJSON, mergeDramas, nextEpisode, readLibrary, removeHistory, resumePosition, storageKey, toggleFavorite, writeLibrary } from './library.ts';
 import type { Drama, WatchRecord } from './types.ts';
 
 const drama: Drama = { id: '7710503618658454553', title: '测试短剧', description: '', cover: '', episodeCount: 78 };
@@ -32,4 +32,23 @@ test('next episode cannot skip a locked episode and pagination deduplicates', ()
   assert.equal(nextEpisode([{ number: 7, id: '7', state: 'listed' }], 6)?.number, 7);
   assert.equal(mergeDramas([drama], [drama]).length, 1);
   assert.equal(addProgress(addProgress(emptyLibrary(), record), { ...record, seconds: 70 }).history.length, 1);
+});
+test('history removal and JSON backup export/import sanitize fields safely', () => {
+  let lib = addProgress(toggleFavorite(emptyLibrary(), drama), record);
+  const json = exportLibraryJSON(lib);
+  assert.equal(json.includes('mediaUrl'), false);
+  const restored = importLibraryJSON(json);
+  assert.ok(restored);
+  assert.deepEqual(restored, lib);
+  assert.equal(importLibraryJSON('{"unrelated":true}'), null);
+  assert.equal(importLibraryJSON('{"favorites":"invalid"}'), null);
+  assert.equal(importLibraryJSON('{"favorites":[{"id":"bad"}]}'), null);
+  assert.equal(importLibraryJSON('{"history":"invalid"}'), null);
+  assert.equal(importLibraryJSON('{"history":[{"drama":{"id":"7710503618658454553","title":"x","description":"","cover":"","episodeCount":1},"episode":0,"seconds":0,"duration":10,"updatedAt":1,"completed":false}]}'), null);
+  assert.equal(importLibraryJSON('{"favorites":[],"speed":99}'), null);
+  assert.equal(importLibraryJSON('bad json'), null);
+  lib = removeHistory(lib, drama.id);
+  assert.equal(lib.history.length, 0);
+  lib = addProgress(lib, record);
+  assert.equal(clearHistory(lib).history.length, 0);
 });

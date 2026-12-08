@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -78,6 +78,9 @@ func newRangeInput(ctx context.Context, source, dir string, slots chan struct{})
 	return &rangeInput{ctx: ctx, client: client, source: source, dir: dir, size: res.ContentLength, validator: res.Header.Get("ETag"), lastModified: res.Header.Get("Last-Modified"), network: slots}, nil
 }
 func (p *rangeInput) block(index int64) ([]byte, error) {
+	return p.blockContext(p.ctx, index)
+}
+func (p *rangeInput) blockContext(reqCtx context.Context, index int64) ([]byte, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	start := index * inputBlockSize
@@ -102,13 +105,19 @@ func (p *rangeInput) block(index int64) ([]byte, error) {
 		}
 		return b, nil
 	}
+	workCtx, cancel := context.WithCancel(p.ctx)
+	defer cancel()
+	if reqCtx != nil && reqCtx != p.ctx {
+		stop := context.AfterFunc(reqCtx, cancel)
+		defer stop()
+	}
 	select {
 	case p.network <- struct{}{}:
 		defer func() { <-p.network }()
-	case <-p.ctx.Done():
-		return nil, p.ctx.Err()
+	case <-workCtx.Done():
+		return nil, workCtx.Err()
 	}
-	req, _ := http.NewRequestWithContext(p.ctx, "GET", p.source, nil)
+	req, _ := http.NewRequestWithContext(workCtx, "GET", p.source, nil)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	if p.validator != "" {
 		req.Header.Set("If-Match", p.validator)
@@ -166,9 +175,27 @@ func (p *rangeInput) block(index int64) ([]byte, error) {
 	}
 	return b, nil
 }
-func (p *rangeInput) server() *httptest.Server {
+type rangeProxyServer struct {
+	URL string
+	srv *http.Server
+	ln  net.Listener
+}
+
+func (s *rangeProxyServer) Close() {
+	if s == nil {
+		return
+	}
+	if s.srv != nil {
+		_ = s.srv.Close()
+	}
+	if s.ln != nil {
+		_ = s.ln.Close()
+	}
+}
+
+func (p *rangeInput) server() *rangeProxyServer {
 	token := "/" + randomToken()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != token || (r.Method != "GET" && r.Method != "HEAD") {
 			http.NotFound(w, r)
 			return
@@ -213,7 +240,7 @@ func (p *rangeInput) server() *httptest.Server {
 			if r.Context().Err() != nil {
 				return
 			}
-			b, e := p.block(pos / inputBlockSize)
+			b, e := p.blockContext(r.Context(), pos/inputBlockSize)
 			if e != nil {
 				return
 			}
@@ -227,7 +254,12 @@ func (p *rangeInput) server() *httptest.Server {
 			}
 			pos += n
 		}
-	}))
-	server.URL += token
-	return server
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	return &rangeProxyServer{URL: "http://" + ln.Addr().String() + token, srv: srv, ln: ln}
 }

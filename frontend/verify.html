@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>红果 · 本地视频源验证</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/src/verify.ts"></script>
+</head>
+<body>
+  <header><a class="brand" href="/" aria-label="首页"><span class="brand-icon">▶</span> 红果 <span class="brand-sub">本地播放器</span></a><span class="local">仅本机访问</span></header>
+  <main>
+    <div class="intro"><div><p class="eyebrow">视频源验证 · 最小框架</p><h1>从一个真实链接开始。</h1><p class="muted">检查官方分集和视频来源，再验证浏览器实际播放。</p></div><span class="version">LOCAL / 0.2</span></div>
+    <form id="inspect-form"><label class="sr-only" for="source-input">红果官方播放页链接或剧集 ID</label><input id="source-input" name="source" type="text" placeholder="粘贴 hongguoduanju.com/player/… 链接或剧集 ID" required autocomplete="off" spellcheck="false"><button id="cancel-button" type="button" hidden>取消</button><button id="inspect-button" type="submit">检查视频源</button></form>
+    <div class="helper"><div class="channel-controls"><label>验证通道 <select id="channel"><option value="guest">游客设备接口</option><option value="web">官方公开网页</option></select></label><label id="episode-control">检查第 <input id="episode-number" type="number" min="1" max="5000" value="6"> 集</label></div><button id="example-button" class="text-button" type="button">试用官方样本 · 初见玫瑰</button></div>
+    <p id="request-status" role="status" aria-live="polite">等待输入链接。</p>
+    <section class="workspace">
+      <div class="player-panel">
+        <div class="player-heading"><span id="player-title">播放预览</span><span id="episode-label">尚未选择剧集</span></div>
+        <div class="video-stage"><video id="player" controls playsinline preload="none" hidden></video><div id="player-empty"><span class="empty-play">▷</span><h2>等待真实视频源</h2><p>粘贴官方链接，开始检查。</p></div></div>
+        <div class="player-footer"><span id="playback-status" role="status" aria-live="polite">尚未加载视频</span><label>倍速 <select id="speed" aria-label="播放倍速"><option value="1">1.0×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2.0×</option></select></label></div>
+        <div class="notice"><strong>验证说明</strong><p>媒体地址可访问不代表正片可播。公开页面可能提供预览或占位内容，请核对实际画面；未返回的分集不会自动解锁。</p></div>
+      </div>
+      <aside class="detail-panel">
+        <div class="section-title"><h2>剧集信息</h2><span id="source-badge" class="badge">未检查</span></div>
+        <h3 id="series-title">选择一部短剧</h3><p id="series-intro" class="muted detail-intro">这里会显示官方页面返回的剧集资料和分集目录。</p>
+        <div class="stats"><div><span id="total-count">—</span><small>总集数</small></div><div><span id="accessible-count">—</span><small>上游标记可访问</small></div><div><span id="listed-count">—</span><small>已提供分集 ID</small></div></div>
+        <div class="section-title episode-heading"><h2>选集</h2><label class="autoplay"><input id="autoplay" type="checkbox"> 自动下一集</label></div>
+        <p class="muted legend">有链接的集数可检查；“未提供”表示官方响应缺少分集 ID。</p>
+        <div id="episodes" class="episodes"><p class="muted">检查后显示分集。</p></div>
+      </aside>
+    </section>
+    <section class="evidence-panel"><div class="section-title"><h2>来源与验证记录</h2><span id="checked-at" class="muted">尚无记录</span></div><div class="checks"><div><span>官方页面</span><strong id="check-page">待检查</strong></div><div><span>媒体请求</span><strong id="check-media">待检查</strong></div><div><span>浏览器播放</span><strong id="check-browser">未尝试</strong></div></div><a id="official-link" class="source-link" hidden target="_blank" rel="noreferrer">查看官方页面</a><ul id="notes"><li>不使用示例视频，不接入第三方解析站。</li></ul><details id="diagnostic-details" hidden><summary>查看结构化诊断</summary><pre id="diagnostic-json"></pre></details></section>
+    <footer>个人本机验证工具 · 与红果官方无关 · 内容能力以实际接口响应为准</footer>
+  </main>
+</body>
+</html>

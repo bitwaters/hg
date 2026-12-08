@@ -38,6 +38,11 @@ func randomToken() string {
 	return hex.EncodeToString(b)
 }
 func (a *adapter) profileRequest(w http.ResponseWriter, r *http.Request, port int) {
+	config, _ := deploymentConfig(port)
+	a.profileRequestWithConfig(w, r, port, config)
+}
+
+func (a *adapter) profileRequestWithConfig(w http.ResponseWriter, r *http.Request, port int, config deployment) {
 	a.profilesOnce.Do(func() {
 		dir := filepath.Join(".cache", "profiles")
 		_ = os.MkdirAll(dir, 0700)
@@ -122,7 +127,6 @@ func (a *adapter) profileRequest(w http.ResponseWriter, r *http.Request, port in
 	p.Active++
 	reg.Unlock()
 	defer func() { reg.Lock(); p.Active--; reg.Unlock() }()
-	config, _ := deploymentConfig(port)
 	http.SetCookie(w, &http.Cookie{Secure: config.secure || r.TLS != nil, Name: profileCookie, Value: id, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 30 * 24 * 60 * 60})
 	if r.URL.Path == "/api/profile" {
 		if r.Method != http.MethodGet && r.Method != http.MethodDelete {
@@ -132,7 +136,7 @@ func (a *adapter) profileRequest(w http.ResponseWriter, r *http.Request, port in
 		writeJSON(w, 200, map[string]any{"independent": true, "recommendationSource": "官方客户端游客推荐", "feedbackSupported": false})
 		return
 	}
-	child.handlerOnce.Do(func() { child.handler = newHandler(child, port) })
+	child.handlerOnce.Do(func() { child.handler = newHandlerWithDeployment(child, port, config, nil) })
 	child.handler.ServeHTTP(w, r)
 }
 

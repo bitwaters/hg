@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -14,6 +15,13 @@ type officialHomeSection struct {
 	Title string  `json:"title"`
 	Items []drama `json:"items"`
 }
+
+var sharedOfficialHome = struct {
+	sync.Mutex
+	data     []byte
+	until    time.Time
+	inflight chan struct{}
+}{}
 
 func parseOfficialHome(body []byte) ([]officialHomeSection, error) {
 	m := routerAssignment.FindIndex(body)
@@ -66,31 +74,70 @@ func (a *adapter) serveOfficialHome(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]string{"error": "只支持 GET"})
 		return
 	}
-	if b, ok := a.cachedCatalog("official-home"); ok && r.URL.Query().Get("refresh") != "1" {
-		writeRawJSON(w, b)
+	forceRefresh := r.URL.Query().Get("refresh") == "1"
+	for {
+		sharedOfficialHome.Lock()
+		if !forceRefresh && len(sharedOfficialHome.data) > 0 && time.Now().Before(sharedOfficialHome.until) {
+			b := sharedOfficialHome.data
+			sharedOfficialHome.Unlock()
+			writeRawJSON(w, b)
+			return
+		}
+		if wait := sharedOfficialHome.inflight; wait != nil {
+			sharedOfficialHome.Unlock()
+			select {
+			case <-wait:
+				forceRefresh = false
+				continue
+			case <-r.Context().Done():
+				writeJSON(w, 502, map[string]string{"error": "官网热播读取已取消"})
+				return
+			}
+		}
+		done := make(chan struct{})
+		sharedOfficialHome.inflight = done
+		stale := sharedOfficialHome.data
+		sharedOfficialHome.Unlock()
+
+		b, err := a.fetchOfficialHome(r.Context())
+		sharedOfficialHome.Lock()
+		if err == nil {
+			sharedOfficialHome.data = b
+			sharedOfficialHome.until = time.Now().Add(5 * time.Minute)
+		}
+		sharedOfficialHome.inflight = nil
+		close(done)
+		sharedOfficialHome.Unlock()
+
+		if err == nil {
+			writeRawJSON(w, b)
+			return
+		}
+		if !forceRefresh && len(stale) > 0 {
+			writeRawJSON(w, stale)
+			return
+		}
+		writeJSON(w, 502, map[string]string{"error": err.Error()})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+}
+func (a *adapter) fetchOfficialHome(parent context.Context) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, officialOrigin+"/", nil)
 	req.Header.Set("User-Agent", "Mozilla/5.0 HongguoPersonalPlayer/0.3")
 	res, e := a.client.Do(req)
 	if e != nil {
-		writeJSON(w, 502, map[string]string{"error": "官网热播暂时无法读取"})
-		return
+		return nil, errors.New("官网热播暂时无法读取")
 	}
 	defer res.Body.Close()
 	b, e := io.ReadAll(io.LimitReader(res.Body, maxPageBytes+1))
 	if e != nil || res.StatusCode != 200 || len(b) > maxPageBytes {
-		writeJSON(w, 502, map[string]string{"error": "官网热播返回异常"})
-		return
+		return nil, errors.New("官网热播返回异常")
 	}
 	sections, e := parseOfficialHome(b)
 	if e != nil {
-		writeJSON(w, 502, map[string]string{"error": e.Error()})
-		return
+		return nil, e
 	}
-	out := map[string]any{"sections": sections, "source": "官网公开热播（保留官网顺序）"}
-	a.cacheCatalog("official-home", out)
-	writeJSON(w, 200, out)
+	return json.Marshal(map[string]any{"sections": sections, "source": "官网公开热播（保留官网顺序）"})
 }
